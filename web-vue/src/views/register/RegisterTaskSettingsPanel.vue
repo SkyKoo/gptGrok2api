@@ -1372,6 +1372,7 @@ const emit = defineEmits<{
 <style scoped>
 .register-task-settings {
   display: grid;
+  align-content: start;
   gap: 16px;
 }
 

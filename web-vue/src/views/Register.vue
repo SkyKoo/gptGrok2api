@@ -594,6 +594,7 @@ pageRuntime.onShow(() => {
 <style scoped>
 .register-layout {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 18px;
 }
 
@@ -642,19 +643,10 @@ pageRuntime.onShow(() => {
   flex: 1;
 }
 
-@media (min-width: 1280px) {
-  .register-layout {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    align-items: stretch;
-  }
-}
-
-.register-config-column {
-  min-width: 0;
-}
-
 .register-config-column {
   display: grid;
+  align-content: start;
+  min-width: 0;
   gap: 16px;
 }
 
