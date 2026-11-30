@@ -9,6 +9,23 @@ import subprocess
 import sys
 
 
+def check_mac_fonts(source: Path, parser: argparse.ArgumentParser) -> None:
+    fonts_dir = source / 'grok-browser' / 'mac-fonts'
+    if fonts_dir.is_symlink() or not fonts_dir.is_dir():
+        parser.error('grok-browser/mac-fonts/ is missing; sync fonts from your local CFM checkout first '
+                     '(./deploy/release-tools/sync-mac-fonts.sh <ssh-host> <remote-source-dir>)')
+    has_font = False
+    for entry in fonts_dir.iterdir():
+        if entry.name.startswith('.'):
+            continue
+        if entry.is_symlink() or not entry.is_file():
+            parser.error('grok-browser/mac-fonts/ must contain only regular font files')
+        has_font = True
+    if not has_font:
+        parser.error('grok-browser/mac-fonts/ has no font files; sync fonts from your local CFM checkout first '
+                     '(./deploy/release-tools/sync-mac-fonts.sh <ssh-host> <remote-source-dir>)')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--root', type=Path, required=True, help='absolute CFM runtime directory')
@@ -37,6 +54,7 @@ def main():
         parser.error('this checkout does not match the candidate commit in the plan')
     if subprocess.check_output([*git, 'status', '--porcelain'], text=True).strip():
         parser.error('the candidate checkout must be clean')
+    check_mac_fonts(source, parser)
 
     current_tool = runtime / 'tools/paired-deploy/current/paired-deploy.py'
     tool = subprocess.check_output(['sudo', '-n', 'readlink', '-e', str(current_tool)], text=True).strip()

@@ -98,10 +98,13 @@ Adobe 交互验证，线上 ARM64 实际效果及 `--fingerprint-fonts-dir` 消�
 geoip 首次使用会直连下载约 70 MiB 的 GeoLite2 数据库并缓存到 CloakBrowser 缓存目录（首次下载
 不受 `CLOAKBROWSER_GEOIP_TIMEOUT_SECONDS` 限制）；超过 30 天后的后台更新若因短命子进程退出遗留
 `GeoLite2-City.mmdb.tmp.*`，后续启动会自动清理超过 10 分钟的陈旧临时文件。真实平台字体属厂商
-专有、不能进 Git：仓库仅跟踪 `grok-browser/mac-fonts/.gitkeep` 以保持干净检出可构建；在目标
-构建机候选检出构建前需先同步 Mac 字体到 `grok-browser/mac-fonts/`（构建时可加 `--build-arg REQUIRE_MAC_FONTS=1`
-防空目录），并用容器内 `fc-list` 核对 `MACOS_FONT_TELLS`（若省略约 183 MiB 的 `Apple Color Emoji.ttc`，
-覆盖率为 19/20）。Windows 伪装需按 Dockerfile 注释准备 `grok-browser/windows-fonts/` 并同步指定
+专有、不能进 Git：仓库仅跟踪 `grok-browser/mac-fonts/.gitkeep` 以保持干净检出可构建；本机
+CFM 仓库在 `grok-browser/mac-fonts/` 保存一份精简后的 Mac 核心字体副本（覆盖 20/20
+`MACOS_FONT_TELLS` 与常用 macOS 系统/Web 字体）。在目标构建机构建前，运行
+`./deploy/release-tools/sync-mac-fonts.sh "$CFM_DEPLOY_HOST" "$CFM_SOURCE_DIR"` 校验并按需
+同步（远端已存在且摘要一致时自动跳过，不读取系统字体目录）；`deploy/release.py` 也会在启动
+配套发布前校验 `grok-browser/mac-fonts/` 非空，Dockerfile 另提供 `--build-arg REQUIRE_MAC_FONTS=1`。
+Windows 伪装需按 Dockerfile 注释准备 `grok-browser/windows-fonts/` 并同步指定
 `ADOBE_BROWSER_FINGERPRINT_FONTS_DIR`。
 
 地区资料表单先选择国家，再等待姓名和生日控件就绪，按当前字段填写并校验。

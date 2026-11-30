@@ -113,10 +113,14 @@ python3 deploy/release-tools/paired-deploy.py init \
   --output operations/cfm-paired-release-20261115
 ```
 
-生产批次直接在部署主机生成。先读取已安装 rolling 脚本的摘要，与本次审阅的工具版本核对后填写计划中的 `rolling_sha256`。
+生产批次直接在部署主机生成。先从本机 CFM 检出运行 `./deploy/release-tools/sync-mac-fonts.sh "$CFM_DEPLOY_HOST" "$CFM_SOURCE_DIR"`（远端 `grok-browser/mac-fonts/` 已一致时自动跳过，缺失或不一致时从本机仓库副本同步，不读系统字体目录）。再读取已安装 rolling 脚本的摘要，与本次审阅的工具版本核对后填写计划中的 `rolling_sha256`。
 从候选 CFM 检出启动并传入这份计划。生成器读完 JSON 并核对主机工具摘要后，在目标文件系统的临时目录生成工具包，逐项复核清单和文件摘要，再原子改名为正式批次。
 
 ```sh
+# 本机按需同步 Worker 字体（远端已有且摘要一致时跳过）
+./deploy/release-tools/sync-mac-fonts.sh "$CFM_DEPLOY_HOST" "$CFM_SOURCE_DIR"
+
+# 部署主机启动配套发布（会先校验 grok-browser/mac-fonts/ 非空）
 sudo -n sha256sum "$CFM_RUNTIME_ROOT/tools/rolling-deploy.py"
 python3 deploy/release.py --root "$CFM_RUNTIME_ROOT" reviewed.json
 ```

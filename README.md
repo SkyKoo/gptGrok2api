@@ -380,9 +380,10 @@ App 与共享 Worker 使用 [配套发布入口](deploy/release.py)。命令、�
 [发布工具](deploy/release-tools/PAIRED.md)，仅更新 App 时可使用[蓝绿发布工具](deploy/release-tools/ROLLING.md)。
 
 ```sh
-# 从已审阅的 CFM 检出安装工具，目标主机和运行根目录由部署环境提供。
+# 从已审阅的 CFM 检出安装工具并按需同步 Worker 字体，目标主机和路径由部署环境提供。
 ./deploy/release-tools/install.sh "$CFM_DEPLOY_HOST" "$CFM_RUNTIME_ROOT"
 ./deploy/release-tools/install-paired.sh "$CFM_DEPLOY_HOST" "$CFM_RUNTIME_ROOT"
+./deploy/release-tools/sync-mac-fonts.sh "$CFM_DEPLOY_HOST" "$CFM_SOURCE_DIR"
 
 # 在部署主机的候选检出中，传入本批已审阅的发布计划。
 python3 deploy/release.py --root "$CFM_RUNTIME_ROOT" reviewed.json
