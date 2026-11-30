@@ -77,6 +77,21 @@ Adobe 不共享登录 Cookie 或账号目录。Node 子进程失去应答后禁�
 邮箱验证分别有持久提交标记，结果未知不再次提交。遇到持续人机验证、手机号或未识别
 表单时结束本次流程。CFM 使用 Adobe 发件人域过滤邮箱验证码。
 
+CloakBrowser 默认在 Linux 上伪装 Windows 桌面，并以容器 UTC / C.UTF-8 运行；缺少
+Windows 字体与时区/语言错配是上游反自动化系统（Adobe / Arkose）的明确 bot 信号。
+可通过 worker 环境变量逐项对齐（默认全部关闭，不改变现有启动行为）：
+
+- `ADOBE_BROWSER_GEOIP=1`：按出口 IP 自动推导时区与 locale（镜像已内置 `mmdb-lib`；
+  首次使用会下载约 70 MiB 的 GeoLite2 数据库并缓存到 CloakBrowser 缓存目录）。
+- `ADOBE_BROWSER_TIMEZONE` / `ADOBE_BROWSER_LOCALE`：显式 IANA 时区 / BCP-47 locale，
+  优先级高于 geoip。
+- `ADOBE_BROWSER_FINGERPRINT_PLATFORM`：覆盖 `--fingerprint-platform`（如 `windows`、`macos`）。
+- `ADOBE_BROWSER_FINGERPRINT_FONTS_DIR`：指向目标平台字体目录。
+- `ADOBE_BROWSER_WEBRTC_IP`：`auto` 或显式 IP，覆盖 `--fingerprint-webrtc-ip`。
+
+真实 Windows 字体属微软专有、不能 apt 安装也不能进 Git；按 Dockerfile 中的注释挂载到
+`/usr/local/share/fonts/windows/`，并配合 `ADOBE_BROWSER_FINGERPRINT_FONTS_DIR` 使用。
+
 地区资料表单先选择国家，再等待姓名和生日控件就绪，按当前字段填写并校验。
 韩国表单只在已授权的创建步骤接受两项已识别的必选同意：个人信息收集使用，以及向
 韩国/境外 Adobe 实体和服务商转移；可选营销控件保持原值。缺失、重复、禁用、未生效

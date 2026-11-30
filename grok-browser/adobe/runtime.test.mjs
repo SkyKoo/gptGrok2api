@@ -145,6 +145,44 @@ test('CloakBrowser uses its persistent API without passing a Chrome channel or p
   assert.equal(result, context);
 });
 
+test('CloakBrowser forwards env-driven geoip, timezone, locale and fingerprint flags', async () => {
+  let captured;
+  await launchPersistentBrowser('/fixture/retained-profile', {}, {
+    env: {
+      ADOBE_BROWSER_BACKEND: 'cloakbrowser',
+      ADOBE_BROWSER_GEOIP: '1',
+      ADOBE_BROWSER_TIMEZONE: 'Asia/Tokyo',
+      ADOBE_BROWSER_LOCALE: 'ja-JP',
+      ADOBE_BROWSER_FINGERPRINT_PLATFORM: 'macos',
+      ADOBE_BROWSER_FINGERPRINT_FONTS_DIR: '/usr/local/share/fonts/mac',
+      ADOBE_BROWSER_WEBRTC_IP: 'auto',
+    },
+    importer: async () => ({ launchPersistentContext: async options => { captured = options; return {}; } }),
+  });
+  assert.equal(captured.geoip, true);
+  assert.equal(captured.timezone, 'Asia/Tokyo');
+  assert.equal(captured.locale, 'ja-JP');
+  assert.deepEqual(captured.args, [
+    '--restore-last-session',
+    '--window-size=1440,900',
+    '--fingerprint-platform=macos',
+    '--fingerprint-fonts-dir=/usr/local/share/fonts/mac',
+    '--fingerprint-webrtc-ip=auto',
+  ]);
+});
+
+test('CloakBrowser omits geoip and fingerprint options when the env vars are absent', async () => {
+  let captured;
+  await launchPersistentBrowser('/fixture/retained-profile', {}, {
+    env: { ADOBE_BROWSER_BACKEND: 'cloakbrowser' },
+    importer: async () => ({ launchPersistentContext: async options => { captured = options; return {}; } }),
+  });
+  assert.equal(Object.hasOwn(captured, 'geoip'), false);
+  assert.equal(Object.hasOwn(captured, 'timezone'), false);
+  assert.equal(Object.hasOwn(captured, 'locale'), false);
+  assert.deepEqual(captured.args, ['--restore-last-session', '--window-size=1440,900']);
+});
+
 test('unknown backends and channels stop before importing or launching any browser', async () => {
   for (const [env, code] of [
     [{ ADOBE_BROWSER_BACKEND: 'unknown' }, 'browser_backend_invalid'],

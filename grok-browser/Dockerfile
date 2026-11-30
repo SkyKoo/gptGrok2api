@@ -7,7 +7,8 @@ ENV PYTHONUNBUFFERED=1 \
     TURNSTILE_HEADLESS=0 \
     TURNSTILE_CONCURRENCY=1 \
     CLOAKBROWSER_CACHE_DIR=/data/cloakbrowser \
-    CLOAKBROWSER_AUTO_UPDATE=false
+    CLOAKBROWSER_AUTO_UPDATE=false \
+    CLOAKBROWSER_GEOIP_TIMEOUT_SECONDS=8
 
 COPY --from=adobe-node /usr/bin/node /usr/local/bin/node
 COPY --from=adobe-node /usr/lib/node_modules /usr/local/lib/node_modules
@@ -26,6 +27,16 @@ COPY grok-browser/common ./common
 COPY grok-browser/turnstile ./turnstile
 COPY grok-browser/run-docker.sh ./run-docker.sh
 RUN chmod +x ./run-docker.sh
+
+# Optional: real Windows fonts for the Windows persona. CloakBrowser defaults to a
+# Windows fingerprint on Linux, so a Windows persona with zero Windows fonts is a
+# bot tell (FingerprintJS flags the mismatch). These fonts are Microsoft-proprietary
+# and must not be committed to git. To provision them, place the fonts under a
+# gitignored `grok-browser/windows-fonts/` directory, uncomment the two lines below,
+# and set ADOBE_BROWSER_FINGERPRINT_FONTS_DIR=/usr/local/share/fonts/windows in the
+# worker's Compose environment.
+# COPY grok-browser/windows-fonts/ /usr/local/share/fonts/windows/
+# RUN fc-cache -f
 
 EXPOSE 8899
 HEALTHCHECK --interval=15s --timeout=5s --start-period=30s --retries=4 \

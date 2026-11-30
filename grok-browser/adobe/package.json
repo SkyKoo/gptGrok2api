@@ -12,6 +12,8 @@
   },
   "dependencies": {
     "playwright": "1.65.0",
-    "cloakbrowser": "0.6.4"
+    "cloakbrowser": "0.6.4",
+    "mmdb-lib": "^3.0.2",
+    "socks-proxy-agent": "^10.0.0"
   }
 }
