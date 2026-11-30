@@ -119,7 +119,7 @@ test('existing host usage still selects installed Chrome', async () => {
   });
 });
 
-test('CloakBrowser uses its persistent API without passing a Chrome channel or protocol identity', async () => {
+test('CloakBrowser defaults to macOS persona, packaged fonts and geoip without protocol identity', async () => {
   let calls = 0;
   const context = {};
   const result = await launchPersistentBrowser('/fixture/retained-profile', {}, {
@@ -133,7 +133,8 @@ test('CloakBrowser uses its persistent API without passing a Chrome channel or p
         assert.equal(options.headless, false);
         assert.equal(options.humanize, true);
         assert.deepEqual(options.launchOptions, { timeout: 60_000 });
-        assert.deepEqual(options.args, ['--restore-last-session', '--window-size=1440,900']);
+        assert.equal(options.geoip, true);
+        assert.deepEqual(options.args, ['--restore-last-session', '--window-size=1440,900', '--fingerprint-platform=macos', '--fingerprint-fonts-dir=/usr/local/share/fonts/mac']);
         for (const key of ['channel', 'contextOptions', 'userAgent', 'locale', 'timezone', 'deviceScaleFactor']) {
           assert.equal(Object.hasOwn(options, key), false);
         }
@@ -145,42 +146,45 @@ test('CloakBrowser uses its persistent API without passing a Chrome channel or p
   assert.equal(result, context);
 });
 
-test('CloakBrowser forwards env-driven geoip, timezone, locale and fingerprint flags', async () => {
+test('CloakBrowser forwards explicit env overrides for platform, fonts, geoip, timezone and locale', async () => {
   let captured;
   await launchPersistentBrowser('/fixture/retained-profile', {}, {
     env: {
       ADOBE_BROWSER_BACKEND: 'cloakbrowser',
-      ADOBE_BROWSER_GEOIP: '1',
+      ADOBE_BROWSER_GEOIP: '0',
       ADOBE_BROWSER_TIMEZONE: 'Asia/Tokyo',
       ADOBE_BROWSER_LOCALE: 'ja-JP',
-      ADOBE_BROWSER_FINGERPRINT_PLATFORM: 'macos',
-      ADOBE_BROWSER_FINGERPRINT_FONTS_DIR: '/usr/local/share/fonts/mac',
+      ADOBE_BROWSER_FINGERPRINT_PLATFORM: 'windows',
+      ADOBE_BROWSER_FINGERPRINT_FONTS_DIR: '/custom/fonts',
       ADOBE_BROWSER_WEBRTC_IP: 'auto',
     },
     importer: async () => ({ launchPersistentContext: async options => { captured = options; return {}; } }),
   });
-  assert.equal(captured.geoip, true);
+  assert.equal(Object.hasOwn(captured, 'geoip'), false);
   assert.equal(captured.timezone, 'Asia/Tokyo');
   assert.equal(captured.locale, 'ja-JP');
   assert.deepEqual(captured.args, [
     '--restore-last-session',
     '--window-size=1440,900',
-    '--fingerprint-platform=macos',
-    '--fingerprint-fonts-dir=/usr/local/share/fonts/mac',
+    '--fingerprint-platform=windows',
+    '--fingerprint-fonts-dir=/custom/fonts',
     '--fingerprint-webrtc-ip=auto',
   ]);
 });
 
-test('CloakBrowser omits geoip and fingerprint options when the env vars are absent', async () => {
-  let captured;
-  await launchPersistentBrowser('/fixture/retained-profile', {}, {
+test('CloakBrowser falls back to a non-geoip launch when geoip resolution fails', async () => {
+  const geoipEnabled = [];
+  const context = {};
+  const result = await launchPersistentBrowser('/fixture/retained-profile', {}, {
     env: { ADOBE_BROWSER_BACKEND: 'cloakbrowser' },
-    importer: async () => ({ launchPersistentContext: async options => { captured = options; return {}; } }),
+    importer: async () => ({ launchPersistentContext: async options => {
+      geoipEnabled.push(options.geoip === true);
+      if (options.geoip === true) throw new Error('GeoIP resolution timed out after 8s');
+      return context;
+    } }),
   });
-  assert.equal(Object.hasOwn(captured, 'geoip'), false);
-  assert.equal(Object.hasOwn(captured, 'timezone'), false);
-  assert.equal(Object.hasOwn(captured, 'locale'), false);
-  assert.deepEqual(captured.args, ['--restore-last-session', '--window-size=1440,900']);
+  assert.deepEqual(geoipEnabled, [true, false]);
+  assert.equal(result, context);
 });
 
 test('unknown backends and channels stop before importing or launching any browser', async () => {
@@ -223,7 +227,11 @@ test('dedicated refresh opts out of tab restoration without changing stored iden
     });
     assert.equal(result,context);
     assert.equal(directory,'/fixture/existing-profile');
-    assert.deepEqual(captured.args,['--window-size=1440,900']);
+    if (backend === 'cloakbrowser') {
+      assert.deepEqual(captured.args, ['--window-size=1440,900', '--fingerprint-platform=macos', '--fingerprint-fonts-dir=/usr/local/share/fonts/mac']);
+    } else {
+      assert.deepEqual(captured.args, ['--window-size=1440,900']);
+    }
     assert.equal(captured.proxy.password,'secret');
     assert.equal(captured.viewport,null);
   }

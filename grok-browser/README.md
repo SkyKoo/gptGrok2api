@@ -77,24 +77,23 @@ Adobe 不共享登录 Cookie 或账号目录。Node 子进程失去应答后禁�
 邮箱验证分别有持久提交标记，结果未知不再次提交。遇到持续人机验证、手机号或未识别
 表单时结束本次流程。CFM 使用 Adobe 发件人域过滤邮箱验证码。
 
-CloakBrowser 默认在 Linux 上伪装 Windows 桌面，并以容器 UTC / C.UTF-8 运行；缺少
-Windows 字体与时区/语言错配是上游反自动化系统（Adobe / Arkose）的明确 bot 信号。
-可通过 worker 环境变量逐项对齐（默认全部关闭，不改变现有启动行为）：
+CloakBrowser 在 Linux 上默认伪装 Windows、且容器以 UTC / C.UTF-8 运行，是上游反自动化
+系统（Adobe / Arkose）的明确 bot 信号。Adobe 启动默认改为 **macOS 伪装**并**开启 geoip**
+（按每个任务的出口 IP 自动推导时区/locale），Mac 字体已从本机拷入 `grok-browser/mac-fonts/`
+（gitignore）并由 Dockerfile 烘焙进镜像；geoip 解析失败时回退到无 geoip 启动，不让注册整体失败。
 
-- `ADOBE_BROWSER_GEOIP=1`：按出口 IP 自动推导时区与 locale（镜像已内置 `mmdb-lib`；
-  首次使用会下载约 70 MiB 的 GeoLite2 数据库并缓存到 CloakBrowser 缓存目录）。
-- `ADOBE_BROWSER_TIMEZONE` / `ADOBE_BROWSER_LOCALE`：显式 IANA 时区 / BCP-47 locale，
-  优先级高于 geoip。
-- `ADOBE_BROWSER_FINGERPRINT_PLATFORM`：覆盖 `--fingerprint-platform`（如 `windows`、`macos`）。
-- `ADOBE_BROWSER_FINGERPRINT_FONTS_DIR`：指向目标平台字体目录。
+以下环境变量仍可覆盖默认行为：
+
+- `ADOBE_BROWSER_FINGERPRINT_PLATFORM`：默认 `macos`；设为 `windows` 切回 Windows 伪装。
+- `ADOBE_BROWSER_GEOIP=0`：关闭 geoip（默认开启）。
+- `ADOBE_BROWSER_TIMEZONE` / `ADOBE_BROWSER_LOCALE`：显式 IANA 时区 / BCP-47 locale，优先于 geoip。
+- `ADOBE_BROWSER_FINGERPRINT_FONTS_DIR`：默认 `/usr/local/share/fonts/mac`。
 - `ADOBE_BROWSER_WEBRTC_IP`：`auto` 或显式 IP，覆盖 `--fingerprint-webrtc-ip`。
 
-真实平台字体属厂商专有、不能 apt 安装也不能进 Git：Windows 伪装需从 Windows 机的
-`C:\Windows\Fonts\` 拷入 `/usr/local/share/fonts/windows/`；macOS 伪装（
-`ADOBE_BROWSER_FINGERPRINT_PLATFORM=macos`）需从 Mac 的 `/System/Library/Fonts`、
-`/System/Library/Fonts/Supplemental`、`/Library/Fonts` 拷入
-`/usr/local/share/fonts/mac/`。按 Dockerfile 中的注释挂载，并配合
-`ADOBE_BROWSER_FINGERPRINT_FONTS_DIR` 使用。
+geoip 首次使用会下载约 70 MiB 的 GeoLite2 数据库并缓存到 CloakBrowser 缓存目录。真实平台
+字体属厂商专有、不能 apt 安装也不能进 Git：macOS 字体在 `grok-browser/mac-fonts/`（不进 Git，
+在 O 机器候选检出构建前需先把该目录同步过去）；Windows 伪装需从 Windows 机 `C:\Windows\Fonts\`
+拷入 `grok-browser/windows-fonts/` 并按 Dockerfile 注释烘焙。
 
 地区资料表单先选择国家，再等待姓名和生日控件就绪，按当前字段填写并校验。
 韩国表单只在已授权的创建步骤接受两项已识别的必选同意：个人信息收集使用，以及向

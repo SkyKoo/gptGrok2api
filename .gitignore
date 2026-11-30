@@ -73,3 +73,7 @@ scripts/test_*.py
 scripts/probe_*.py
 scripts/pix_browser_capture.py
 /web/
+
+# 打进 worker 镜像的专有平台字体（不提交，从本机 Mac / Windows 拷贝）
+grok-browser/mac-fonts/
+grok-browser/windows-fonts/
