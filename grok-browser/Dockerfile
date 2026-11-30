@@ -28,14 +28,21 @@ COPY grok-browser/turnstile ./turnstile
 COPY grok-browser/run-docker.sh ./run-docker.sh
 RUN chmod +x ./run-docker.sh
 
-# Optional: real Windows fonts for the Windows persona. CloakBrowser defaults to a
-# Windows fingerprint on Linux, so a Windows persona with zero Windows fonts is a
-# bot tell (FingerprintJS flags the mismatch). These fonts are Microsoft-proprietary
-# and must not be committed to git. To provision them, place the fonts under a
-# gitignored `grok-browser/windows-fonts/` directory, uncomment the two lines below,
-# and set ADOBE_BROWSER_FINGERPRINT_FONTS_DIR=/usr/local/share/fonts/windows in the
-# worker's Compose environment.
+# Optional: real platform fonts for the spoofed persona. CloakBrowser defaults to a
+# Windows fingerprint on Linux, so a Windows persona with zero Windows fonts — and a
+# macOS persona without Mac fonts — is a bot tell (FingerprintJS flags the mismatch).
+# These fonts are proprietary and must not be committed to git. Place them under a
+# gitignored directory, uncomment the matching pair below, and set
+# ADOBE_BROWSER_FINGERPRINT_FONTS_DIR to the destination directory in the worker's
+# Compose environment.
+#
+# Windows persona — copy from a Windows machine's C:\Windows\Fonts\:
 # COPY grok-browser/windows-fonts/ /usr/local/share/fonts/windows/
+# RUN fc-cache -f
+#
+# macOS persona — copy from a Mac's /System/Library/Fonts{,/Supplemental} and
+# /Library/Fonts:
+# COPY grok-browser/mac-fonts/ /usr/local/share/fonts/mac/
 # RUN fc-cache -f
 
 EXPOSE 8899

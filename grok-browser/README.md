@@ -89,8 +89,12 @@ Windows 字体与时区/语言错配是上游反自动化系统（Adobe / Arkose
 - `ADOBE_BROWSER_FINGERPRINT_FONTS_DIR`：指向目标平台字体目录。
 - `ADOBE_BROWSER_WEBRTC_IP`：`auto` 或显式 IP，覆盖 `--fingerprint-webrtc-ip`。
 
-真实 Windows 字体属微软专有、不能 apt 安装也不能进 Git；按 Dockerfile 中的注释挂载到
-`/usr/local/share/fonts/windows/`，并配合 `ADOBE_BROWSER_FINGERPRINT_FONTS_DIR` 使用。
+真实平台字体属厂商专有、不能 apt 安装也不能进 Git：Windows 伪装需从 Windows 机的
+`C:\Windows\Fonts\` 拷入 `/usr/local/share/fonts/windows/`；macOS 伪装（
+`ADOBE_BROWSER_FINGERPRINT_PLATFORM=macos`）需从 Mac 的 `/System/Library/Fonts`、
+`/System/Library/Fonts/Supplemental`、`/Library/Fonts` 拷入
+`/usr/local/share/fonts/mac/`。按 Dockerfile 中的注释挂载，并配合
+`ADOBE_BROWSER_FINGERPRINT_FONTS_DIR` 使用。
 
 地区资料表单先选择国家，再等待姓名和生日控件就绪，按当前字段填写并校验。
 韩国表单只在已授权的创建步骤接受两项已识别的必选同意：个人信息收集使用，以及向
