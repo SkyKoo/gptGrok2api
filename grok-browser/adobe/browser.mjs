@@ -285,7 +285,12 @@ export class BrowserRegistration {
     catch (error) { throw new RegistrationError(error.code === 'ENOENT' ? 'browser_profile_missing' : 'browser_profile_unavailable'); }
     if (!profile.isDirectory() || profile.isSymbolicLink()) throw new RegistrationError('browser_profile_unavailable');
     await chmod(profileDir, 0o700);
-    this.context = await this.startupProgress.run('starting_browser', () => this.launchBrowser(profileDir, { headless: this.headless }));
+    const launch = this.launchBrowser === launchPersistentBrowser
+      ? () => this.launchBrowser(profileDir, { headless: this.headless }, {
+        onLaunchDiagnostic: info => { this.browserLaunch = info; },
+      })
+      : () => this.launchBrowser(profileDir, { headless: this.headless });
+    this.context = await this.startupProgress.run('starting_browser', launch);
     this.creationTracker = new CreationTracker(this.store, this.context);
     this.networkDiagnostics ??= new NetworkDiagnostics();
     this.networkDiagnostics.attach(this.context);
@@ -300,7 +305,8 @@ export class BrowserRegistration {
     try {
       await this.startupProgress.run('adobe_loading_account_page', () => this.page.goto('https://account.adobe.com/', { waitUntil: 'domcontentloaded', timeout: TIMEOUT.navigation }));
     } catch (error) {
-      try { await this.store.save({ startupFailure: this.startupProgress.failureDetails(error) }); }
+      try { await this.store.save({ startupFailure: this.startupProgress.failureDetails(error),
+        ...(this.browserLaunch ? { lastBrowserLaunch: this.browserLaunch } : {}) }); }
       catch { /* Preserve the navigation failure if diagnostic persistence fails. */ }
       throw error;
     }
@@ -328,7 +334,8 @@ export class BrowserRegistration {
       await this.store.setStage(outcome.code ? 'needs_manual' : 'form_ready', outcome.code);
     } catch (error) {
       await this.store.save({ stage: 'needs_manual', code: 'login_ui_not_ready',
-        startupFailure: this.startupProgress.failureDetails(error) });
+        startupFailure: this.startupProgress.failureDetails(error),
+        ...(this.browserLaunch ? { lastBrowserLaunch: this.browserLaunch } : {}) });
     }
     return this.status();
   }

@@ -1,7 +1,15 @@
+import { lstatSync, readdirSync, unlinkSync } from 'node:fs';
+import { homedir } from 'node:os';
+import path from 'node:path';
 import { RegistrationError } from './core.mjs';
 import { REGISTRATION_TIMEOUTS } from './registration-timeouts.mjs';
 
 const LAUNCH_TIMEOUT_MS = REGISTRATION_TIMEOUTS.launch;
+const DEFAULT_MAC_FONTS_DIR = '/usr/local/share/fonts/mac';
+const DEFAULT_CLOAKBROWSER_LOCALE = 'en-US';
+const DEFAULT_GEOIP_TIMEOUT_SECONDS = '8';
+const STALE_GEOIP_TMP_MS = 10 * 60 * 1000;
+const FALSY_ENV_VALUES = new Set(['0', 'false', 'off', 'no']);
 
 // Playwright errors can contain the full launch command, proxy credentials and
 // profile paths. Convert them to fixed categories before crossing the RPC pipe.
@@ -17,11 +25,59 @@ export function browserLaunchError(error) {
   return new RegistrationError(code);
 }
 
-// geoip 解析失败（数据库下载、出口 IP 探测或超时）会让启动报错；按固定模式识别，
-// 用于在 geoip 不可达时回退到无 geoip 启动，而不是把注册整体判为启动失败。
-function isGeoipLaunchFailure(error) {
-  const message = typeof error?.message === 'string' ? error.message : '';
-  return /GeoIP|geoip|mmdb-lib|egress IP|exit IP/i.test(message);
+// 严格匹配 cloakbrowser@0.6.4 dist/geoip.js 抛出的固定前缀错误，
+// 避免代理地址或 profile 路径含 geoip 字样时误把普通启动失败当作 GeoIP 失败重试。
+export function geoipLaunchFailureReason(error) {
+  const message = typeof error?.message === 'string' ? error.message.trim() : '';
+  if (/^mmdb-lib is required for geoip\b/i.test(message)) return 'mmdb_missing';
+  if (/^GeoIP resolution timed out\b/i.test(message)) return 'timeout';
+  if (/^GeoIP resolution failed:.*database is unavailable/i.test(message)) return 'db_unavailable';
+  if (/^GeoIP resolution failed:.*egress IP/i.test(message)) return 'egress_ip_unavailable';
+  if (/^GeoIP resolution failed:.*could not determine/i.test(message)) return 'fields_incomplete';
+  if (/^GeoIP (?:resolution|lookup) failed\b/i.test(message)) return 'lookup_failed';
+  return null;
+}
+
+function parseGeoipEnabled(raw) {
+  if (raw === undefined) return true;
+  const normalized = String(raw).trim().toLowerCase();
+  if (!normalized) return true;
+  return !FALSY_ENV_VALUES.has(normalized);
+}
+
+function hasPopulatedFontsDir(dir) {
+  try {
+    return readdirSync(dir, { withFileTypes: true }).some(entry =>
+      !entry.name.startsWith('.') && entry.isFile());
+  } catch {
+    return false;
+  }
+}
+
+function safeToken(value, fallback) {
+  return typeof value === 'string' && /^[A-Za-z0-9_-]{1,32}$/.test(value) ? value : fallback;
+}
+
+// worker-rpc 是短命子进程；CloakBrowser 满 30 天的后台 GeoIP 更新不等待退出，
+// 进程提前结束时会在 geoip 目录残留 GeoLite2-City.mmdb.tmp.<ts>。仅清理明确陈旧的普通临时文件。
+export function cleanupStaleGeoipTemps(env = process.env, { now = Date.now } = {}) {
+  const cacheDir = env.CLOAKBROWSER_CACHE_DIR?.trim() || path.join(homedir(), '.cloakbrowser');
+  const geoipDir = path.join(cacheDir, 'geoip');
+  let entries;
+  try { entries = readdirSync(geoipDir); } catch { return 0; }
+  let removed = 0;
+  for (const name of entries) {
+    if (!/^GeoLite2-City\.mmdb\.tmp\.\d+$/.test(name)) continue;
+    const target = path.join(geoipDir, name);
+    try {
+      const stat = lstatSync(target);
+      if (!stat.isFile() || stat.isSymbolicLink()) continue;
+      if (now() - stat.mtimeMs < STALE_GEOIP_TMP_MS) continue;
+      unlinkSync(target);
+      removed++;
+    } catch { /* 清理失败不阻断浏览器启动。 */ }
+  }
+  return removed;
 }
 
 /** 显式代理配置，不继承宿主环境；去掉 URL 根斜线，凭据与 server 分开。 */
@@ -75,20 +131,32 @@ export async function launchPersistentBrowser(profileDir, { headless = false, re
     if (typeof runtime.launchPersistentContext !== 'function') {
       throw new RegistrationError('browser_backend_incompatible');
     }
-    // CloakBrowser 的信任杠杆，与 Grok 侧 common/browser.py 的 browser_kwargs 对齐。
-    // Linux 默认伪装 Windows 且容器以 UTC/C.UTF-8 运行，是上游反自动化系统
-    // （Adobe / Arkose）的明确 bot 信号。这里默认改为 macOS 伪装 + 出口 IP 对齐，
-    // 并指向打包进镜像的 Mac 字体；环境变量仍可覆盖（关闭 geoip 用 =0）。
+    // CloakBrowser 的环境参数：与 Grok 侧 common/browser.py 的 browser_kwargs 保持同一
+    // macOS 伪装与英文 UI 基线，默认在代码内启用 macOS 伪装、en-US locale 与 geoip
+    // （由出口 IP 推导时区与 WebRTC exitIp），避免修改镜像 ENV 破坏 image-only 配套发布。
+    const hostPlatform = dependencies.platform ?? process.platform;
+    const hasFontsDir = dependencies.hasFontsDir ?? hasPopulatedFontsDir;
+    const onLaunchDiagnostic = dependencies.onLaunchDiagnostic;
     const cloakArgs = [...args];
-    const fingerprintPlatform = (env.ADOBE_BROWSER_FINGERPRINT_PLATFORM ?? 'macos').trim();
+    const fingerprintPlatform = (env.ADOBE_BROWSER_FINGERPRINT_PLATFORM ?? 'macos').trim().toLowerCase();
     if (fingerprintPlatform) cloakArgs.push(`--fingerprint-platform=${fingerprintPlatform}`);
-    const fingerprintFontsDir = (env.ADOBE_BROWSER_FINGERPRINT_FONTS_DIR ?? '/usr/local/share/fonts/mac').trim();
+    let fingerprintFontsDir = '';
+    if (env.ADOBE_BROWSER_FINGERPRINT_FONTS_DIR !== undefined) {
+      fingerprintFontsDir = env.ADOBE_BROWSER_FINGERPRINT_FONTS_DIR.trim();
+    } else if (hostPlatform === 'linux' && fingerprintPlatform === 'macos' && hasFontsDir(DEFAULT_MAC_FONTS_DIR)) {
+      fingerprintFontsDir = DEFAULT_MAC_FONTS_DIR;
+    }
     if (fingerprintFontsDir) cloakArgs.push(`--fingerprint-fonts-dir=${fingerprintFontsDir}`);
     const webrtcIp = env.ADOBE_BROWSER_WEBRTC_IP?.trim();
     if (webrtcIp) cloakArgs.push(`--fingerprint-webrtc-ip=${webrtcIp}`);
     const timezone = env.ADOBE_BROWSER_TIMEZONE?.trim();
-    const locale = env.ADOBE_BROWSER_LOCALE?.trim();
-    const geoip = env.ADOBE_BROWSER_GEOIP !== '0';
+    // Adobe 表单、重登和 OTP 选择器仅覆盖英文/中文；默认固定 en-US，仍由 geoip 推导时区与 WebRTC exitIp。
+    // 显式设 ADOBE_BROWSER_LOCALE=auto 或空字符串时才交由 geoip 推导 locale。
+    const rawLocale = env.ADOBE_BROWSER_LOCALE;
+    const locale = rawLocale === undefined
+      ? DEFAULT_CLOAKBROWSER_LOCALE
+      : rawLocale.trim().toLowerCase() === 'auto' ? '' : rawLocale.trim();
+    const geoip = parseGeoipEnabled(env.ADOBE_BROWSER_GEOIP);
     const baseOptions = {
       userDataDir: profileDir,
       headless,
@@ -100,18 +168,49 @@ export async function launchPersistentBrowser(profileDir, { headless = false, re
       ...(locale ? { locale } : {}),
       launchOptions: { timeout: LAUNCH_TIMEOUT_MS },
     };
-    // npm 0.6.4 的持久接口将 timeout 放在 launchOptions；不复用 Grok 的平台指纹参数。
+    const emitDiagnostic = (geoipFallback, geoipFailureReason) => {
+      if (typeof onLaunchDiagnostic !== 'function') return;
+      try {
+        onLaunchDiagnostic({
+          backend: 'cloakbrowser',
+          platform: fingerprintPlatform ? safeToken(fingerprintPlatform, 'custom') : 'default',
+          fonts_dir_applied: Boolean(fingerprintFontsDir),
+          locale: locale ? safeToken(locale, 'custom') : 'auto',
+          geoip_requested: geoip,
+          geoip_fallback: geoipFallback,
+          ...(geoipFailureReason ? { geoip_failure_reason: geoipFailureReason } : {}),
+        });
+      } catch { /* 诊断回调不得影响已成功的浏览器启动。 */ }
+    };
+    // npm 0.6.4 的持久接口将 Playwright 启动超时放在 launchOptions；
+    // GeoIP 超时由子进程内临时默认 CLOAKBROWSER_GEOIP_TIMEOUT_SECONDS=8 控制，不改动镜像 ENV。
+    const processEnv = dependencies.processEnv ?? (env === process.env ? process.env : null);
+    const cleanupGeoipTemps = dependencies.cleanupGeoipTemps ?? (env === process.env ? () => cleanupStaleGeoipTemps(env) : () => 0);
+    const prevGeoipTimeout = processEnv?.CLOAKBROWSER_GEOIP_TIMEOUT_SECONDS;
+    const applyDefaultGeoipTimeout = Boolean(geoip && processEnv && !prevGeoipTimeout?.trim());
+    if (geoip) cleanupGeoipTemps();
+    if (applyDefaultGeoipTimeout) processEnv.CLOAKBROWSER_GEOIP_TIMEOUT_SECONDS = DEFAULT_GEOIP_TIMEOUT_SECONDS;
     try {
-      return await runtime.launchPersistentContext({ ...baseOptions, ...(geoip ? { geoip: true } : {}) });
+      const context = await runtime.launchPersistentContext({ ...baseOptions, ...(geoip ? { geoip: true } : {}) });
+      emitDiagnostic(false);
+      return context;
     } catch (error) {
-      // geoip 首次需下载约 70 MiB 数据库并经代理查询出口 IP；任一失败都可能让启动
-      // 报错。回退到不带 geoip 的启动（保留 macOS/字体/代理/显式 timezone/locale），
-      // 避免注册因上游出口环境不可达而整体失败。
-      if (geoip && isGeoipLaunchFailure(error)) {
-        try { return await runtime.launchPersistentContext(baseOptions); }
-        catch (retryError) { throw browserLaunchError(retryError); }
+      // geoip 数据库不可用、出口 IP 探测失败或超时时，回退到不带 geoip 的启动
+      // （保留 macOS/字体/代理/locale 及显式 timezone），并记录脱敏回退原因。
+      const reason = geoip ? geoipLaunchFailureReason(error) : null;
+      if (reason) {
+        try {
+          const context = await runtime.launchPersistentContext(baseOptions);
+          emitDiagnostic(true, reason);
+          return context;
+        } catch (retryError) { throw browserLaunchError(retryError); }
       }
       throw browserLaunchError(error);
+    } finally {
+      if (applyDefaultGeoipTimeout) {
+        if (prevGeoipTimeout === undefined) delete processEnv.CLOAKBROWSER_GEOIP_TIMEOUT_SECONDS;
+        else processEnv.CLOAKBROWSER_GEOIP_TIMEOUT_SECONDS = prevGeoipTimeout;
+      }
     }
   }
   if (typeof runtime.chromium?.launchPersistentContext !== 'function') {

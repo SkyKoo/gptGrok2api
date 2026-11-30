@@ -1,6 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { launchPersistentBrowser, browserProxy, browserLaunchError } from './browser-runtime.mjs';
+import { mkdir, mkdtemp, readdir, rm, symlink, utimes, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import {
+  launchPersistentBrowser,
+  browserProxy,
+  browserLaunchError,
+  geoipLaunchFailureReason,
+  cleanupStaleGeoipTemps,
+} from './browser-runtime.mjs';
 
 test('proxy root slash is normalized and credentials remain separate from the server', () => {
   assert.equal(browserProxy(''), undefined);
@@ -119,23 +128,32 @@ test('existing host usage still selects installed Chrome', async () => {
   });
 });
 
-test('CloakBrowser defaults to macOS persona, packaged fonts and geoip without protocol identity', async () => {
+test('CloakBrowser defaults to macOS persona, en-US locale, packaged fonts on Linux and geoip without protocol identity', async () => {
   let calls = 0;
+  let observedGeoipTimeout;
+  const diagnostics = [];
+  const fakeProcessEnv = {};
   const context = {};
   const result = await launchPersistentBrowser('/fixture/retained-profile', {}, {
     env: { ADOBE_BROWSER_BACKEND: 'cloakbrowser', ADOBE_BROWSER_CHANNEL: 'chromium' },
+    platform: 'linux',
+    hasFontsDir: dir => dir === '/usr/local/share/fonts/mac',
+    processEnv: fakeProcessEnv,
+    onLaunchDiagnostic: info => diagnostics.push(info),
     importer: async name => {
       assert.equal(name, 'cloakbrowser');
       return { launchPersistentContext: async options => {
         calls++;
+        observedGeoipTimeout = fakeProcessEnv.CLOAKBROWSER_GEOIP_TIMEOUT_SECONDS;
         assert.equal(options.userDataDir, '/fixture/retained-profile');
         assert.equal(options.viewport, null);
         assert.equal(options.headless, false);
         assert.equal(options.humanize, true);
         assert.deepEqual(options.launchOptions, { timeout: 60_000 });
         assert.equal(options.geoip, true);
+        assert.equal(options.locale, 'en-US');
         assert.deepEqual(options.args, ['--restore-last-session', '--window-size=1440,900', '--fingerprint-platform=macos', '--fingerprint-fonts-dir=/usr/local/share/fonts/mac']);
-        for (const key of ['channel', 'contextOptions', 'userAgent', 'locale', 'timezone', 'deviceScaleFactor']) {
+        for (const key of ['channel', 'contextOptions', 'userAgent', 'timezone', 'deviceScaleFactor']) {
           assert.equal(Object.hasOwn(options, key), false);
         }
         return context;
@@ -143,48 +161,211 @@ test('CloakBrowser defaults to macOS persona, packaged fonts and geoip without p
     },
   });
   assert.equal(calls, 1);
+  assert.equal(observedGeoipTimeout, '8');
+  assert.equal(Object.hasOwn(fakeProcessEnv, 'CLOAKBROWSER_GEOIP_TIMEOUT_SECONDS'), false);
+  assert.deepEqual(diagnostics, [{
+    backend: 'cloakbrowser',
+    platform: 'macos',
+    fonts_dir_applied: true,
+    locale: 'en-US',
+    geoip_requested: true,
+    geoip_fallback: false,
+  }]);
   assert.equal(result, context);
 });
 
-test('CloakBrowser forwards explicit env overrides for platform, fonts, geoip, timezone and locale', async () => {
-  let captured;
-  await launchPersistentBrowser('/fixture/retained-profile', {}, {
-    env: {
-      ADOBE_BROWSER_BACKEND: 'cloakbrowser',
-      ADOBE_BROWSER_GEOIP: '0',
-      ADOBE_BROWSER_TIMEZONE: 'Asia/Tokyo',
-      ADOBE_BROWSER_LOCALE: 'ja-JP',
-      ADOBE_BROWSER_FINGERPRINT_PLATFORM: 'windows',
-      ADOBE_BROWSER_FINGERPRINT_FONTS_DIR: '/custom/fonts',
-      ADOBE_BROWSER_WEBRTC_IP: 'auto',
-    },
-    importer: async () => ({ launchPersistentContext: async options => { captured = options; return {}; } }),
-  });
-  assert.equal(Object.hasOwn(captured, 'geoip'), false);
-  assert.equal(captured.timezone, 'Asia/Tokyo');
-  assert.equal(captured.locale, 'ja-JP');
-  assert.deepEqual(captured.args, [
-    '--restore-last-session',
-    '--window-size=1440,900',
-    '--fingerprint-platform=windows',
-    '--fingerprint-fonts-dir=/custom/fonts',
-    '--fingerprint-webrtc-ip=auto',
-  ]);
+test('CloakBrowser omits default Mac fonts dir on Windows persona, non-Linux host, or empty fonts dir', async () => {
+  for (const [label, opts] of [
+    ['windows persona', { env: { ADOBE_BROWSER_BACKEND: 'cloakbrowser', ADOBE_BROWSER_FINGERPRINT_PLATFORM: 'Windows' }, platform: 'linux', hasFontsDir: () => true, expectedPlatform: 'windows' }],
+    ['darwin host', { env: { ADOBE_BROWSER_BACKEND: 'cloakbrowser' }, platform: 'darwin', hasFontsDir: () => true, expectedPlatform: 'macos' }],
+    ['empty fonts dir', { env: { ADOBE_BROWSER_BACKEND: 'cloakbrowser' }, platform: 'linux', hasFontsDir: () => false, expectedPlatform: 'macos' }],
+  ]) {
+    let captured;
+    const diagnostics = [];
+    await launchPersistentBrowser('/fixture/retained-profile', {}, {
+      env: opts.env,
+      platform: opts.platform,
+      hasFontsDir: opts.hasFontsDir,
+      onLaunchDiagnostic: info => diagnostics.push(info),
+      importer: async () => ({ launchPersistentContext: async options => { captured = options; return {}; } }),
+    });
+    assert.deepEqual(captured.args, [
+      '--restore-last-session',
+      '--window-size=1440,900',
+      `--fingerprint-platform=${opts.expectedPlatform}`,
+    ], label);
+    assert.equal(diagnostics[0].fonts_dir_applied, false, label);
+    assert.equal(diagnostics[0].platform, opts.expectedPlatform, label);
+  }
 });
 
-test('CloakBrowser falls back to a non-geoip launch when geoip resolution fails', async () => {
-  const geoipEnabled = [];
-  const context = {};
-  const result = await launchPersistentBrowser('/fixture/retained-profile', {}, {
+test('CloakBrowser forwards explicit env overrides and supports falsy geoip and auto locale', async () => {
+  for (const falsy of ['0', ' 0 ', 'false', 'FALSE', 'off', 'no']) {
+    let captured;
+    await launchPersistentBrowser('/fixture/retained-profile', {}, {
+      env: {
+        ADOBE_BROWSER_BACKEND: 'cloakbrowser',
+        ADOBE_BROWSER_GEOIP: falsy,
+        ADOBE_BROWSER_TIMEZONE: 'Asia/Tokyo',
+        ADOBE_BROWSER_LOCALE: 'ja-JP',
+        ADOBE_BROWSER_FINGERPRINT_PLATFORM: 'windows',
+        ADOBE_BROWSER_FINGERPRINT_FONTS_DIR: '/custom/fonts',
+        ADOBE_BROWSER_WEBRTC_IP: 'auto',
+      },
+      platform: 'linux',
+      hasFontsDir: () => true,
+      importer: async () => ({ launchPersistentContext: async options => { captured = options; return {}; } }),
+    });
+    assert.equal(Object.hasOwn(captured, 'geoip'), false);
+    assert.equal(captured.timezone, 'Asia/Tokyo');
+    assert.equal(captured.locale, 'ja-JP');
+    assert.deepEqual(captured.args, [
+      '--restore-last-session',
+      '--window-size=1440,900',
+      '--fingerprint-platform=windows',
+      '--fingerprint-fonts-dir=/custom/fonts',
+      '--fingerprint-webrtc-ip=auto',
+    ]);
+  }
+  for (const autoLocale of ['auto', 'AUTO', '']) {
+    let captured;
+    const diagnostics = [];
+    await launchPersistentBrowser('/fixture/retained-profile', {}, {
+      env: { ADOBE_BROWSER_BACKEND: 'cloakbrowser', ADOBE_BROWSER_LOCALE: autoLocale },
+      platform: 'linux',
+      hasFontsDir: () => false,
+      onLaunchDiagnostic: info => diagnostics.push(info),
+      importer: async () => ({ launchPersistentContext: async options => { captured = options; return {}; } }),
+    });
+    assert.equal(Object.hasOwn(captured, 'locale'), false);
+    assert.equal(captured.geoip, true);
+    assert.equal(diagnostics[0].locale, 'auto');
+  }
+});
+
+test('CloakBrowser respects an existing CLOAKBROWSER_GEOIP_TIMEOUT_SECONDS value', async () => {
+  const fakeProcessEnv = { CLOAKBROWSER_GEOIP_TIMEOUT_SECONDS: '15' };
+  let observed;
+  await launchPersistentBrowser('/fixture/retained-profile', {}, {
     env: { ADOBE_BROWSER_BACKEND: 'cloakbrowser' },
-    importer: async () => ({ launchPersistentContext: async options => {
-      geoipEnabled.push(options.geoip === true);
-      if (options.geoip === true) throw new Error('GeoIP resolution timed out after 8s');
-      return context;
+    platform: 'linux',
+    hasFontsDir: () => false,
+    processEnv: fakeProcessEnv,
+    importer: async () => ({ launchPersistentContext: async () => {
+      observed = fakeProcessEnv.CLOAKBROWSER_GEOIP_TIMEOUT_SECONDS;
+      return {};
     } }),
   });
-  assert.deepEqual(geoipEnabled, [true, false]);
-  assert.equal(result, context);
+  assert.equal(observed, '15');
+  assert.equal(fakeProcessEnv.CLOAKBROWSER_GEOIP_TIMEOUT_SECONDS, '15');
+});
+
+test('CloakBrowser falls back to a non-geoip launch only on real GeoIP errors and records sanitized diagnostics', async () => {
+  const geoipErrors = [
+    ['GeoIP resolution timed out after 8s', 'timeout'],
+    ['GeoIP lookup failed for 203.0.113.9: corrupt db', 'lookup_failed'],
+    ['GeoIP resolution failed: GeoIP database is unavailable', 'db_unavailable'],
+    ['GeoIP resolution failed: could not discover the egress IP', 'egress_ip_unavailable'],
+    ['GeoIP resolution failed: could not determine timezone', 'fields_incomplete'],
+    ['mmdb-lib is required for geoip: true. Install it with: npm install mmdb-lib', 'mmdb_missing'],
+  ];
+  for (const [message, expectedReason] of geoipErrors) {
+    assert.equal(geoipLaunchFailureReason(new Error(message)), expectedReason);
+    const geoipEnabled = [];
+    const locales = [];
+    const diagnostics = [];
+    const context = {};
+    const result = await launchPersistentBrowser('/fixture/retained-profile', {}, {
+      env: { ADOBE_BROWSER_BACKEND: 'cloakbrowser' },
+      platform: 'linux',
+      hasFontsDir: () => false,
+      onLaunchDiagnostic: info => diagnostics.push(info),
+      importer: async () => ({ launchPersistentContext: async options => {
+        geoipEnabled.push(options.geoip === true);
+        locales.push(options.locale);
+        if (options.geoip === true) throw new Error(message);
+        return context;
+      } }),
+    });
+    assert.deepEqual(geoipEnabled, [true, false]);
+    assert.deepEqual(locales, ['en-US', 'en-US']);
+    assert.equal(result, context);
+    assert.deepEqual(diagnostics, [{
+      backend: 'cloakbrowser',
+      platform: 'macos',
+      fonts_dir_applied: false,
+      locale: 'en-US',
+      geoip_requested: true,
+      geoip_fallback: true,
+      geoip_failure_reason: expectedReason,
+    }]);
+    assert.equal(JSON.stringify(diagnostics).includes('203.0.113.9'), false);
+  }
+
+  // Fallback retry failure still maps to a sanitized fixed category.
+  let retryCalls = 0;
+  await assert.rejects(launchPersistentBrowser('/fixture/retained-profile', {}, {
+    env: { ADOBE_BROWSER_BACKEND: 'cloakbrowser' },
+    platform: 'linux',
+    hasFontsDir: () => false,
+    importer: async () => ({ launchPersistentContext: async options => {
+      retryCalls++;
+      if (options.geoip === true) throw new Error('GeoIP resolution timed out after 8s');
+      throw new Error('Timeout 60000ms exceeded proxy=secret-token');
+    } }),
+  }), error => error.code === 'browser_launch_timeout' && !error.message.includes('secret-token'));
+  assert.equal(retryCalls, 2);
+
+  // Non-GeoIP failures mentioning "geoip" in a proxy host or path must not trigger a retry.
+  for (const rawMessage of [
+    'browserType.launchPersistentContext: Timeout 60000ms exceeded --proxy-server=http://geoip.proxy.test:8080',
+    'Failed to create ProcessSingleton at /tmp/geoip-profile/browser',
+  ]) {
+    assert.equal(geoipLaunchFailureReason(new Error(rawMessage)), null);
+    let attempts = 0;
+    await assert.rejects(launchPersistentBrowser('/fixture/retained-profile', {}, {
+      env: { ADOBE_BROWSER_BACKEND: 'cloakbrowser' },
+      platform: 'linux',
+      hasFontsDir: () => false,
+      importer: async () => ({ launchPersistentContext: async () => {
+        attempts++;
+        throw new Error(rawMessage);
+      } }),
+    }), error => !error.message.includes('geoip.proxy.test'));
+    assert.equal(attempts, 1);
+  }
+});
+
+test('cleanupStaleGeoipTemps removes only stale regular GeoIP temp downloads', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'adobe-geoip-tmp-'));
+  t.after(async () => rm(root, { recursive: true, force: true }));
+  const geoipDir = join(root, 'geoip');
+  await mkdir(geoipDir, { recursive: true });
+  const nowMs = Date.parse('2026-11-30T12:00:00Z');
+  const stale = join(geoipDir, 'GeoLite2-City.mmdb.tmp.1000');
+  const fresh = join(geoipDir, 'GeoLite2-City.mmdb.tmp.2000');
+  const activeDb = join(geoipDir, 'GeoLite2-City.mmdb');
+  const unrelated = join(geoipDir, 'keep.txt');
+  const linkTarget = join(root, 'outside.tmp');
+  const linked = join(geoipDir, 'GeoLite2-City.mmdb.tmp.3000');
+  for (const file of [stale, fresh, activeDb, unrelated, linkTarget]) await writeFile(file, 'fixture');
+  await symlink(linkTarget, linked);
+  const oldTime = new Date(nowMs - 20 * 60 * 1000);
+  const recentTime = new Date(nowMs - 60 * 1000);
+  await utimes(stale, oldTime, oldTime);
+  await utimes(activeDb, oldTime, oldTime);
+  await utimes(unrelated, oldTime, oldTime);
+  await utimes(fresh, recentTime, recentTime);
+
+  const removed = cleanupStaleGeoipTemps({ CLOAKBROWSER_CACHE_DIR: root }, { now: () => nowMs });
+  assert.equal(removed, 1);
+  const remaining = (await readdir(geoipDir)).sort();
+  assert.deepEqual(remaining, [
+    'GeoLite2-City.mmdb',
+    'GeoLite2-City.mmdb.tmp.2000',
+    'GeoLite2-City.mmdb.tmp.3000',
+    'keep.txt',
+  ]);
 });
 
 test('unknown backends and channels stop before importing or launching any browser', async () => {
@@ -221,6 +402,8 @@ test('dedicated refresh opts out of tab restoration without changing stored iden
     const context = {};
     const result = await launchPersistentBrowser('/fixture/existing-profile', {restoreLastSession:false}, {
       env:{ADOBE_BROWSER_BACKEND:backend,ADOBE_BROWSER_PROXY:'http://fixture:secret@proxy.test:8080'},
+      platform: 'linux',
+      hasFontsDir: () => true,
       importer:async()=>backend === 'cloakbrowser'
         ? {launchPersistentContext:async options=>{captured=options;directory=options.userDataDir;return context;}}
         : {chromium:{launchPersistentContext:async(dir,options)=>{captured=options;directory=dir;return context;}}},
@@ -228,6 +411,7 @@ test('dedicated refresh opts out of tab restoration without changing stored iden
     assert.equal(result,context);
     assert.equal(directory,'/fixture/existing-profile');
     if (backend === 'cloakbrowser') {
+      assert.equal(captured.locale, 'en-US');
       assert.deepEqual(captured.args, ['--window-size=1440,900', '--fingerprint-platform=macos', '--fingerprint-fonts-dir=/usr/local/share/fonts/mac']);
     } else {
       assert.deepEqual(captured.args, ['--window-size=1440,900']);

@@ -7,8 +7,7 @@ ENV PYTHONUNBUFFERED=1 \
     TURNSTILE_HEADLESS=0 \
     TURNSTILE_CONCURRENCY=1 \
     CLOAKBROWSER_CACHE_DIR=/data/cloakbrowser \
-    CLOAKBROWSER_AUTO_UPDATE=false \
-    CLOAKBROWSER_GEOIP_TIMEOUT_SECONDS=8
+    CLOAKBROWSER_AUTO_UPDATE=false
 
 COPY --from=adobe-node /usr/bin/node /usr/local/bin/node
 COPY --from=adobe-node /usr/lib/node_modules /usr/local/lib/node_modules
@@ -28,13 +27,17 @@ COPY grok-browser/turnstile ./turnstile
 COPY grok-browser/run-docker.sh ./run-docker.sh
 RUN chmod +x ./run-docker.sh
 
-# macOS persona fonts (the default persona). CloakBrowser's macOS persona needs real
-# Mac fonts, otherwise the spoofed Mac browser is an obvious bot tell. These fonts are
-# Apple-proprietary and must not be committed to git: they are copied from a Mac's
-# /System/Library/Fonts{,/Supplemental} into the gitignored grok-browser/mac-fonts/
-# directory and baked into the image here.
+# Optional macOS persona fonts (default persona). Apple system fonts are proprietary
+# and must not be committed to git; only .gitkeep is tracked so clean checkouts build.
+# Before building a production worker image with Mac fonts, sync the font files into
+# grok-browser/mac-fonts/. Pass --build-arg REQUIRE_MAC_FONTS=1 to fail fast if empty.
+ARG REQUIRE_MAC_FONTS=0
 COPY grok-browser/mac-fonts/ /usr/local/share/fonts/mac/
-RUN fc-cache -f
+RUN rm -f /usr/local/share/fonts/mac/.gitkeep \
+    && if [ "$REQUIRE_MAC_FONTS" = "1" ] && [ -z "$(find /usr/local/share/fonts/mac -maxdepth 1 -type f ! -name '.*' -print -quit)" ]; then \
+         echo "REQUIRE_MAC_FONTS=1 set but grok-browser/mac-fonts/ has no font files" >&2; exit 1; \
+       fi \
+    && fc-cache -f
 
 # Optional Windows persona fonts — if ADOBE_BROWSER_FINGERPRINT_PLATFORM=windows is set
 # at runtime, provision the same way from a Windows machine's C:\Windows\Fonts\:

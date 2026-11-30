@@ -140,7 +140,8 @@ async function command(request) {
   // The browser closes when this attempt ends. Keep its fixed, credential-free
   // observation so a later investigation does not have to repeat signup.
   lifecycle = {diagnosticsCapturedAt:diagnostics.captured_at, responsePreparedAt:new Date().toISOString()};
-  await store.save({lastObservation:diagnostics,lastLifecycle:lifecycle});
+  await store.save({lastObservation:diagnostics,lastLifecycle:lifecycle,
+    ...(browser?.browserLaunch ? {lastBrowserLaunch:browser.browserLaunch} : {})});
   // A failed browser can still issue requests after its last status snapshot.
   // Seal creation evidence only after confirmed closure, before Go may retry.
   if (creationOutcome(state).creation_outcome !== 'accepted' && result.stage !== 'completed') {
