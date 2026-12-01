@@ -6,6 +6,7 @@ import { REGISTRATION_TIMEOUTS } from './registration-timeouts.mjs';
 
 const LAUNCH_TIMEOUT_MS = REGISTRATION_TIMEOUTS.launch;
 const DEFAULT_MAC_FONTS_DIR = '/usr/local/share/fonts/mac';
+const DEFAULT_MAC_FONTCONFIG_FILE = '/etc/fonts/mac-only.conf';
 const DEFAULT_CLOAKBROWSER_LOCALE = 'en-US';
 const DEFAULT_GEOIP_TIMEOUT_SECONDS = '8';
 const STALE_GEOIP_TMP_MS = 10 * 60 * 1000;
@@ -49,6 +50,14 @@ function hasPopulatedFontsDir(dir) {
   try {
     return readdirSync(dir, { withFileTypes: true }).some(entry =>
       !entry.name.startsWith('.') && entry.isFile());
+  } catch {
+    return false;
+  }
+}
+
+function hasRegularFile(filePath) {
+  try {
+    return lstatSync(filePath).isFile();
   } catch {
     return false;
   }
@@ -126,27 +135,22 @@ export async function launchPersistentBrowser(profileDir, { headless = false, re
   // Dedicated refresh workers explicitly navigate one page. Restoring previous
   // pages makes Playwright wait for their initialization before returning the
   // context, too early for post-launch page cleanup to prevent that workload.
-  const args = [...(restoreLastSession ? ['--restore-last-session'] : []), '--window-size=1440,900'];
+  const restoreArgs = restoreLastSession ? ['--restore-last-session'] : [];
   if (backend === 'cloakbrowser') {
     if (typeof runtime.launchPersistentContext !== 'function') {
       throw new RegistrationError('browser_backend_incompatible');
     }
-    // CloakBrowser 的环境参数：与 Grok 侧 common/browser.py 的 browser_kwargs 保持同一
-    // macOS 伪装与英文 UI 基线，默认在代码内启用 macOS 伪装、en-US locale 与 geoip
-    // （由出口 IP 推导时区与 WebRTC exitIp），避免修改镜像 ENV 破坏 image-only 配套发布。
+    // CloakBrowser 的环境参数：默认在代码内启用 macOS 伪装、en-US locale、geoip
+    // （由出口 IP 推导时区与 WebRTC exitIp）以及独立 macOS fontconfig 隔离，
+    // 不改动镜像 ENV 以兼容 image-only 配套发布。不传 --window-size / viewport，
+    // 让 CloakBrowser 按默认最大化窗口策略（--start-maximized + viewport: null）启动。
     const hostPlatform = dependencies.platform ?? process.platform;
     const hasFontsDir = dependencies.hasFontsDir ?? hasPopulatedFontsDir;
+    const hasFontconfigFile = dependencies.hasFontconfigFile ?? hasRegularFile;
     const onLaunchDiagnostic = dependencies.onLaunchDiagnostic;
-    const cloakArgs = [...args];
+    const cloakArgs = [...restoreArgs];
     const fingerprintPlatform = (env.ADOBE_BROWSER_FINGERPRINT_PLATFORM ?? 'macos').trim().toLowerCase();
     if (fingerprintPlatform) cloakArgs.push(`--fingerprint-platform=${fingerprintPlatform}`);
-    let fingerprintFontsDir = '';
-    if (env.ADOBE_BROWSER_FINGERPRINT_FONTS_DIR !== undefined) {
-      fingerprintFontsDir = env.ADOBE_BROWSER_FINGERPRINT_FONTS_DIR.trim();
-    } else if (hostPlatform === 'linux' && fingerprintPlatform === 'macos' && hasFontsDir(DEFAULT_MAC_FONTS_DIR)) {
-      fingerprintFontsDir = DEFAULT_MAC_FONTS_DIR;
-    }
-    if (fingerprintFontsDir) cloakArgs.push(`--fingerprint-fonts-dir=${fingerprintFontsDir}`);
     const webrtcIp = env.ADOBE_BROWSER_WEBRTC_IP?.trim();
     if (webrtcIp) cloakArgs.push(`--fingerprint-webrtc-ip=${webrtcIp}`);
     const timezone = env.ADOBE_BROWSER_TIMEZONE?.trim();
@@ -157,11 +161,22 @@ export async function launchPersistentBrowser(profileDir, { headless = false, re
       ? DEFAULT_CLOAKBROWSER_LOCALE
       : rawLocale.trim().toLowerCase() === 'auto' ? '' : rawLocale.trim();
     const geoip = parseGeoipEnabled(env.ADOBE_BROWSER_GEOIP);
+    const processEnv = dependencies.processEnv ?? (env === process.env ? process.env : null);
+    const prevFontconfigFile = processEnv?.FONTCONFIG_FILE;
+    const explicitFontconfig = env.FONTCONFIG_FILE !== undefined || Boolean(prevFontconfigFile?.trim());
+    const applyMacFontconfig = Boolean(
+      !explicitFontconfig
+      && processEnv
+      && hostPlatform === 'linux'
+      && fingerprintPlatform === 'macos'
+      && hasFontsDir(DEFAULT_MAC_FONTS_DIR)
+      && hasFontconfigFile(DEFAULT_MAC_FONTCONFIG_FILE),
+    );
     const baseOptions = {
       userDataDir: profileDir,
       headless,
       humanize: true,
-      viewport: null,
+      humanConfig: { idle_between_actions: true },
       args: cloakArgs,
       ...(proxy ? { proxy } : {}),
       ...(timezone ? { timezone } : {}),
@@ -174,7 +189,8 @@ export async function launchPersistentBrowser(profileDir, { headless = false, re
         onLaunchDiagnostic({
           backend: 'cloakbrowser',
           platform: fingerprintPlatform ? safeToken(fingerprintPlatform, 'custom') : 'default',
-          fonts_dir_applied: Boolean(fingerprintFontsDir),
+          mac_fontconfig_applied: applyMacFontconfig,
+          human_idle_enabled: true,
           locale: locale ? safeToken(locale, 'custom') : 'auto',
           geoip_requested: geoip,
           geoip_fallback: geoipFallback,
@@ -183,20 +199,20 @@ export async function launchPersistentBrowser(profileDir, { headless = false, re
       } catch { /* 诊断回调不得影响已成功的浏览器启动。 */ }
     };
     // npm 0.6.4 的持久接口将 Playwright 启动超时放在 launchOptions；
-    // GeoIP 超时由子进程内临时默认 CLOAKBROWSER_GEOIP_TIMEOUT_SECONDS=8 控制，不改动镜像 ENV。
-    const processEnv = dependencies.processEnv ?? (env === process.env ? process.env : null);
+    // GeoIP 超时与 mac-only fontconfig 均在子进程启动窗口内临时注入 processEnv，不改动镜像 ENV。
     const cleanupGeoipTemps = dependencies.cleanupGeoipTemps ?? (env === process.env ? () => cleanupStaleGeoipTemps(env) : () => 0);
     const prevGeoipTimeout = processEnv?.CLOAKBROWSER_GEOIP_TIMEOUT_SECONDS;
     const applyDefaultGeoipTimeout = Boolean(geoip && processEnv && !prevGeoipTimeout?.trim());
     if (geoip) cleanupGeoipTemps();
     if (applyDefaultGeoipTimeout) processEnv.CLOAKBROWSER_GEOIP_TIMEOUT_SECONDS = DEFAULT_GEOIP_TIMEOUT_SECONDS;
+    if (applyMacFontconfig) processEnv.FONTCONFIG_FILE = DEFAULT_MAC_FONTCONFIG_FILE;
     try {
       const context = await runtime.launchPersistentContext({ ...baseOptions, ...(geoip ? { geoip: true } : {}) });
       emitDiagnostic(false);
       return context;
     } catch (error) {
       // geoip 数据库不可用、出口 IP 探测失败或超时时，回退到不带 geoip 的启动
-      // （保留 macOS/字体/代理/locale 及显式 timezone），并记录脱敏回退原因。
+      // （保留 macOS/fontconfig/代理/locale 及显式 timezone），并记录脱敏回退原因。
       const reason = geoip ? geoipLaunchFailureReason(error) : null;
       if (reason) {
         try {
@@ -211,8 +227,13 @@ export async function launchPersistentBrowser(profileDir, { headless = false, re
         if (prevGeoipTimeout === undefined) delete processEnv.CLOAKBROWSER_GEOIP_TIMEOUT_SECONDS;
         else processEnv.CLOAKBROWSER_GEOIP_TIMEOUT_SECONDS = prevGeoipTimeout;
       }
+      if (applyMacFontconfig) {
+        if (prevFontconfigFile === undefined) delete processEnv.FONTCONFIG_FILE;
+        else processEnv.FONTCONFIG_FILE = prevFontconfigFile;
+      }
     }
   }
+  const args = [...restoreArgs, '--window-size=1440,900'];
   if (typeof runtime.chromium?.launchPersistentContext !== 'function') {
     throw new RegistrationError('browser_backend_incompatible');
   }

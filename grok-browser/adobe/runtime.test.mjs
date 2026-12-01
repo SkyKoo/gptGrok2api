@@ -83,7 +83,11 @@ test('both browser backends receive only the explicit normalized proxy', async (
         : { chromium: { launchPersistentContext: async (_path, options) => { captured = options; } } },
     });
     assert.deepEqual(captured.proxy, { server: 'http://host.docker.internal:7897' });
-    assert.equal(captured.viewport, null);
+    if (backend === 'cloakbrowser') {
+      assert.equal(Object.hasOwn(captured, 'viewport'), false);
+    } else {
+      assert.equal(captured.viewport, null);
+    }
   }
   await assert.rejects(launchPersistentBrowser('/fixture/browser', {}, {
     env: { ADOBE_BROWSER_PROXY: 'http://proxy.test/bad-path' },
@@ -128,9 +132,10 @@ test('existing host usage still selects installed Chrome', async () => {
   });
 });
 
-test('CloakBrowser defaults to macOS persona, en-US locale, packaged fonts on Linux and geoip without protocol identity', async () => {
+test('CloakBrowser defaults to macOS persona, en-US locale, isolated mac fontconfig on Linux, idle humanize, maximized window and geoip', async () => {
   let calls = 0;
   let observedGeoipTimeout;
+  let observedFontconfigFile;
   const diagnostics = [];
   const fakeProcessEnv = {};
   const context = {};
@@ -138,6 +143,7 @@ test('CloakBrowser defaults to macOS persona, en-US locale, packaged fonts on Li
     env: { ADOBE_BROWSER_BACKEND: 'cloakbrowser', ADOBE_BROWSER_CHANNEL: 'chromium' },
     platform: 'linux',
     hasFontsDir: dir => dir === '/usr/local/share/fonts/mac',
+    hasFontconfigFile: file => file === '/etc/fonts/mac-only.conf',
     processEnv: fakeProcessEnv,
     onLaunchDiagnostic: info => diagnostics.push(info),
     importer: async name => {
@@ -145,15 +151,17 @@ test('CloakBrowser defaults to macOS persona, en-US locale, packaged fonts on Li
       return { launchPersistentContext: async options => {
         calls++;
         observedGeoipTimeout = fakeProcessEnv.CLOAKBROWSER_GEOIP_TIMEOUT_SECONDS;
+        observedFontconfigFile = fakeProcessEnv.FONTCONFIG_FILE;
         assert.equal(options.userDataDir, '/fixture/retained-profile');
-        assert.equal(options.viewport, null);
+        assert.equal(Object.hasOwn(options, 'viewport'), false);
         assert.equal(options.headless, false);
         assert.equal(options.humanize, true);
+        assert.deepEqual(options.humanConfig, { idle_between_actions: true });
         assert.deepEqual(options.launchOptions, { timeout: 60_000 });
         assert.equal(options.geoip, true);
         assert.equal(options.locale, 'en-US');
-        assert.deepEqual(options.args, ['--restore-last-session', '--window-size=1440,900', '--fingerprint-platform=macos', '--fingerprint-fonts-dir=/usr/local/share/fonts/mac']);
-        for (const key of ['channel', 'contextOptions', 'userAgent', 'timezone', 'deviceScaleFactor']) {
+        assert.deepEqual(options.args, ['--restore-last-session', '--fingerprint-platform=macos']);
+        for (const key of ['channel', 'contextOptions', 'userAgent', 'timezone', 'deviceScaleFactor', 'viewport']) {
           assert.equal(Object.hasOwn(options, key), false);
         }
         return context;
@@ -162,11 +170,14 @@ test('CloakBrowser defaults to macOS persona, en-US locale, packaged fonts on Li
   });
   assert.equal(calls, 1);
   assert.equal(observedGeoipTimeout, '8');
+  assert.equal(observedFontconfigFile, '/etc/fonts/mac-only.conf');
   assert.equal(Object.hasOwn(fakeProcessEnv, 'CLOAKBROWSER_GEOIP_TIMEOUT_SECONDS'), false);
+  assert.equal(Object.hasOwn(fakeProcessEnv, 'FONTCONFIG_FILE'), false);
   assert.deepEqual(diagnostics, [{
     backend: 'cloakbrowser',
     platform: 'macos',
-    fonts_dir_applied: true,
+    mac_fontconfig_applied: true,
+    human_idle_enabled: true,
     locale: 'en-US',
     geoip_requested: true,
     geoip_fallback: false,
@@ -174,27 +185,37 @@ test('CloakBrowser defaults to macOS persona, en-US locale, packaged fonts on Li
   assert.equal(result, context);
 });
 
-test('CloakBrowser omits default Mac fonts dir on Windows persona, non-Linux host, or empty fonts dir', async () => {
+test('CloakBrowser skips mac-only fontconfig on Windows persona, non-Linux host, missing fonts/config, or explicit FONTCONFIG_FILE', async () => {
   for (const [label, opts] of [
-    ['windows persona', { env: { ADOBE_BROWSER_BACKEND: 'cloakbrowser', ADOBE_BROWSER_FINGERPRINT_PLATFORM: 'Windows' }, platform: 'linux', hasFontsDir: () => true, expectedPlatform: 'windows' }],
-    ['darwin host', { env: { ADOBE_BROWSER_BACKEND: 'cloakbrowser' }, platform: 'darwin', hasFontsDir: () => true, expectedPlatform: 'macos' }],
-    ['empty fonts dir', { env: { ADOBE_BROWSER_BACKEND: 'cloakbrowser' }, platform: 'linux', hasFontsDir: () => false, expectedPlatform: 'macos' }],
+    ['windows persona', { env: { ADOBE_BROWSER_BACKEND: 'cloakbrowser', ADOBE_BROWSER_FINGERPRINT_PLATFORM: 'Windows' }, platform: 'linux', hasFontsDir: () => true, hasFontconfigFile: () => true, processEnv: {}, expectedPlatform: 'windows' }],
+    ['darwin host', { env: { ADOBE_BROWSER_BACKEND: 'cloakbrowser' }, platform: 'darwin', hasFontsDir: () => true, hasFontconfigFile: () => true, processEnv: {}, expectedPlatform: 'macos' }],
+    ['empty fonts dir', { env: { ADOBE_BROWSER_BACKEND: 'cloakbrowser' }, platform: 'linux', hasFontsDir: () => false, hasFontconfigFile: () => true, processEnv: {}, expectedPlatform: 'macos' }],
+    ['missing fontconfig file', { env: { ADOBE_BROWSER_BACKEND: 'cloakbrowser' }, platform: 'linux', hasFontsDir: () => true, hasFontconfigFile: () => false, processEnv: {}, expectedPlatform: 'macos' }],
+    ['explicit empty FONTCONFIG_FILE', { env: { ADOBE_BROWSER_BACKEND: 'cloakbrowser', FONTCONFIG_FILE: '' }, platform: 'linux', hasFontsDir: () => true, hasFontconfigFile: () => true, processEnv: {}, expectedPlatform: 'macos' }],
+    ['existing processEnv FONTCONFIG_FILE', { env: { ADOBE_BROWSER_BACKEND: 'cloakbrowser' }, platform: 'linux', hasFontsDir: () => true, hasFontconfigFile: () => true, processEnv: { FONTCONFIG_FILE: '/etc/fonts/custom.conf' }, expectedPlatform: 'macos', expectedFontconfig: '/etc/fonts/custom.conf' }],
   ]) {
     let captured;
+    let observedFontconfig;
     const diagnostics = [];
     await launchPersistentBrowser('/fixture/retained-profile', {}, {
       env: opts.env,
       platform: opts.platform,
       hasFontsDir: opts.hasFontsDir,
+      hasFontconfigFile: opts.hasFontconfigFile,
+      processEnv: opts.processEnv,
       onLaunchDiagnostic: info => diagnostics.push(info),
-      importer: async () => ({ launchPersistentContext: async options => { captured = options; return {}; } }),
+      importer: async () => ({ launchPersistentContext: async options => {
+        captured = options;
+        observedFontconfig = opts.processEnv.FONTCONFIG_FILE;
+        return {};
+      } }),
     });
     assert.deepEqual(captured.args, [
       '--restore-last-session',
-      '--window-size=1440,900',
       `--fingerprint-platform=${opts.expectedPlatform}`,
     ], label);
-    assert.equal(diagnostics[0].fonts_dir_applied, false, label);
+    assert.equal(observedFontconfig, opts.expectedFontconfig, label);
+    assert.equal(diagnostics[0].mac_fontconfig_applied, false, label);
     assert.equal(diagnostics[0].platform, opts.expectedPlatform, label);
   }
 });
@@ -209,11 +230,11 @@ test('CloakBrowser forwards explicit env overrides and supports falsy geoip and 
         ADOBE_BROWSER_TIMEZONE: 'Asia/Tokyo',
         ADOBE_BROWSER_LOCALE: 'ja-JP',
         ADOBE_BROWSER_FINGERPRINT_PLATFORM: 'windows',
-        ADOBE_BROWSER_FINGERPRINT_FONTS_DIR: '/custom/fonts',
         ADOBE_BROWSER_WEBRTC_IP: 'auto',
       },
       platform: 'linux',
       hasFontsDir: () => true,
+      hasFontconfigFile: () => true,
       importer: async () => ({ launchPersistentContext: async options => { captured = options; return {}; } }),
     });
     assert.equal(Object.hasOwn(captured, 'geoip'), false);
@@ -221,9 +242,7 @@ test('CloakBrowser forwards explicit env overrides and supports falsy geoip and 
     assert.equal(captured.locale, 'ja-JP');
     assert.deepEqual(captured.args, [
       '--restore-last-session',
-      '--window-size=1440,900',
       '--fingerprint-platform=windows',
-      '--fingerprint-fonts-dir=/custom/fonts',
       '--fingerprint-webrtc-ip=auto',
     ]);
   }
@@ -293,7 +312,8 @@ test('CloakBrowser falls back to a non-geoip launch only on real GeoIP errors an
     assert.deepEqual(diagnostics, [{
       backend: 'cloakbrowser',
       platform: 'macos',
-      fonts_dir_applied: false,
+      mac_fontconfig_applied: false,
+      human_idle_enabled: true,
       locale: 'en-US',
       geoip_requested: true,
       geoip_fallback: true,
@@ -412,12 +432,13 @@ test('dedicated refresh opts out of tab restoration without changing stored iden
     assert.equal(directory,'/fixture/existing-profile');
     if (backend === 'cloakbrowser') {
       assert.equal(captured.locale, 'en-US');
-      assert.deepEqual(captured.args, ['--window-size=1440,900', '--fingerprint-platform=macos', '--fingerprint-fonts-dir=/usr/local/share/fonts/mac']);
+      assert.deepEqual(captured.args, ['--fingerprint-platform=macos']);
+      assert.equal(Object.hasOwn(captured, 'viewport'), false);
     } else {
       assert.deepEqual(captured.args, ['--window-size=1440,900']);
+      assert.equal(captured.viewport, null);
     }
     assert.equal(captured.proxy.password,'secret');
-    assert.equal(captured.viewport,null);
   }
 });
 

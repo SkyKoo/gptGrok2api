@@ -32,12 +32,15 @@ RUN chmod +x ./run-docker.sh
 # Before building a production worker image with Mac fonts, sync the font files into
 # grok-browser/mac-fonts/. Pass --build-arg REQUIRE_MAC_FONTS=1 to fail fast if empty.
 ARG REQUIRE_MAC_FONTS=0
+COPY grok-browser/mac-fonts.conf /etc/fonts/mac-only.conf
 COPY grok-browser/mac-fonts/ /usr/local/share/fonts/mac/
 RUN rm -f /usr/local/share/fonts/mac/.gitkeep \
     && if [ "$REQUIRE_MAC_FONTS" = "1" ] && [ -z "$(find /usr/local/share/fonts/mac -maxdepth 1 -type f ! -name '.*' -print -quit)" ]; then \
          echo "REQUIRE_MAC_FONTS=1 set but grok-browser/mac-fonts/ has no font files" >&2; exit 1; \
        fi \
-    && fc-cache -f
+    && mkdir -p /var/cache/fontconfig-mac \
+    && fc-cache -f \
+    && FONTCONFIG_FILE=/etc/fonts/mac-only.conf fc-cache -f
 
 # Optional Windows persona fonts — if ADOBE_BROWSER_FINGERPRINT_PLATFORM=windows is set
 # at runtime, provision the same way from a Windows machine's C:\Windows\Fonts\:

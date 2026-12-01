@@ -77,35 +77,36 @@ Adobe 不共享登录 Cookie 或账号目录。Node 子进程失去应答后禁�
 邮箱验证分别有持久提交标记，结果未知不再次提交。遇到持续人机验证、手机号或未识别
 表单时结束本次流程。CFM 使用 Adobe 发件人域过滤邮箱验证码。
 
-Adobe 的 CloakBrowser 启动默认在代码内启用 **macOS 伪装**、固定 **`en-US` locale** 并**开启
-geoip**（按当次代理出口 IP 推导时区与 WebRTC exit IP，不改动镜像 `ENV` 以兼容 image-only
-配套发布）。GeoIP 探测超时在 Node 子进程内默认设为 8 秒（可由 `CLOAKBROWSER_GEOIP_TIMEOUT_SECONDS`
+Adobe 的 CloakBrowser 启动默认在代码内启用 **macOS 伪装**、固定 **`en-US` locale**、**开启
+geoip**（按当次代理出口 IP 推导时区与 WebRTC exit IP）、开启 `humanize` 及动作间微移（`idle_between_actions: true`），
+并在 Linux 宿主机且 `/usr/local/share/fonts/mac` 与 `/etc/fonts/mac-only.conf` 就绪时，于浏览器启动窗口内临时注入
+`FONTCONFIG_FILE=/etc/fonts/mac-only.conf` 仅向 Chromium 暴露 macOS 字体（屏蔽宿主机 `Liberation`/`FreeFont` 等 Linux 字体，
+且不改动镜像 `ENV` 以兼容 image-only 配套发布）。启动时不传 `--window-size` 与显式 `viewport`，由 CloakBrowser
+按默认最大化窗口策略启动。GeoIP 探测超时在 Node 子进程内默认设为 8 秒（可由 `CLOAKBROWSER_GEOIP_TIMEOUT_SECONDS`
 覆盖）；GeoIP 失败时仅对明确的 GeoIP 错误回退到无 geoip 启动，并将脱敏的启动与回退状态记入
 任务 `state.json` 的 `lastBrowserLaunch`，不中断注册。注意：仅凭环境变更不能提前断言已消除
-Adobe 交互验证，线上 ARM64 实际效果及 `--fingerprint-fonts-dir` 消费情况仍需单变量实测核验；
-历史在 Windows 伪装下创建的既有账号 profile 在下次浏览器 `refresh`/`media` 时也会切换为当前
+Adobe 交互验证；历史在 Windows 伪装下创建的既有账号 profile 在下次浏览器 `refresh`/`media` 时也会切换为当前
 默认伪装。
 
 以下环境变量仍可覆盖默认行为：
 
-- `ADOBE_BROWSER_FINGERPRINT_PLATFORM`：默认 `macos`（不区分大小写）；设为 `windows` 切回 Windows 伪装，此时不会自动附带 Mac 字体目录。
+- `ADOBE_BROWSER_FINGERPRINT_PLATFORM`：默认 `macos`（不区分大小写）；设为 `windows` 切回 Windows 伪装，此时不会注入 `mac-only.conf`。
 - `ADOBE_BROWSER_GEOIP`：默认开启；设为 `0`、`false`、`off` 或 `no` 可关闭 geoip。
 - `ADOBE_BROWSER_TIMEZONE`：显式 IANA 时区，优先于 geoip。
 - `ADOBE_BROWSER_LOCALE`：默认 `en-US`（Adobe 表单、重登与 OTP 选择器仅覆盖英文/中文）；显式传 BCP-47 值可覆盖，设为 `auto` 或空字符串才交由 geoip 按出口国家推导 locale（非英/中文界面会导致部分文本选择器失效）。
-- `ADOBE_BROWSER_FINGERPRINT_FONTS_DIR`：未显式设置时，仅在 Linux 宿主机 + `macos` 伪装且 `/usr/local/share/fonts/mac` 存在非隐藏字体文件时自动传入该路径；空字符串可禁用该参数。
+- `FONTCONFIG_FILE`：默认在 Linux + `macos` 伪装且 `/usr/local/share/fonts/mac` 非空时临时注入 `/etc/fonts/mac-only.conf`；显式设置（含空字符串）可覆盖或禁用自动隔离。
 - `ADOBE_BROWSER_WEBRTC_IP`：`auto` 或显式 IP，覆盖 `--fingerprint-webrtc-ip`。
 
 geoip 首次使用会直连下载约 70 MiB 的 GeoLite2 数据库并缓存到 CloakBrowser 缓存目录（首次下载
 不受 `CLOAKBROWSER_GEOIP_TIMEOUT_SECONDS` 限制）；超过 30 天后的后台更新若因短命子进程退出遗留
 `GeoLite2-City.mmdb.tmp.*`，后续启动会自动清理超过 10 分钟的陈旧临时文件。真实平台字体属厂商
-专有、不能进 Git：仓库仅跟踪 `grok-browser/mac-fonts/.gitkeep` 以保持干净检出可构建；本机
-CFM 仓库在 `grok-browser/mac-fonts/` 保存一份精简后的 Mac 核心字体副本（覆盖 20/20
+专有、不能进 Git：仓库跟踪 `grok-browser/mac-fonts.conf` 与 `grok-browser/mac-fonts/.gitkeep`
+以保持干净检出可构建；本机 CFM 仓库在 `grok-browser/mac-fonts/` 保存一份精简后的 Mac 核心字体副本（覆盖 20/20
 `MACOS_FONT_TELLS` 与常用 macOS 系统/Web 字体）。在目标构建机构建前，运行
 `./deploy/release-tools/sync-mac-fonts.sh "$CFM_DEPLOY_HOST" "$CFM_SOURCE_DIR"` 校验并按需
 同步（远端已存在且摘要一致时自动跳过，不读取系统字体目录）；`deploy/release.py` 也会在启动
 配套发布前校验 `grok-browser/mac-fonts/` 非空，Dockerfile 另提供 `--build-arg REQUIRE_MAC_FONTS=1`。
-Windows 伪装需按 Dockerfile 注释准备 `grok-browser/windows-fonts/` 并同步指定
-`ADOBE_BROWSER_FINGERPRINT_FONTS_DIR`。
+Windows 伪装需按 Dockerfile 注释准备 `grok-browser/windows-fonts/` 并使用对应的 fontconfig 配置。
 
 地区资料表单先选择国家，再等待姓名和生日控件就绪，按当前字段填写并校验。
 韩国表单只在已授权的创建步骤接受两项已识别的必选同意：个人信息收集使用，以及向
