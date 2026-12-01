@@ -34,8 +34,8 @@ REDIS = 'gptgrok2api-redis-1'
 RUN_NAME = 'O-CFM-Core-GoogleDrive'
 UPLOAD_NAME = 'O-CFM-Core-Upload-GoogleDrive'
 MAX_BYTES = 64 * 1024 * 1024
-MAX_CORE_BYTES = 256 * 1024 ** 2
-MAX_FILES = 16000
+MAX_CORE_BYTES = 512 * 1024 ** 2
+MAX_FILES = 32000
 MAX_REBUILDABLE_CACHE_BYTES = 2 * 1024 ** 3
 MAX_REBUILDABLE_CACHE_FILES = 50000
 BROWSER_REBUILDABLE_DIRS = frozenset({'cloakbrowser'})
@@ -51,7 +51,7 @@ BROWSER_CACHE_LAYOUTS = {
             '.welcome_shown', 'install_id', 'latest_pro_version_linux-arm64',
             'license.key',
         }),
-        'dirs': frozenset({'denials'}),
+        'dirs': frozenset({'denials', 'geoip'}),
     },
 }
 TOP = ('.env', 'compose.yaml', 'current.json', 'access.json', 'slot-blue.json',

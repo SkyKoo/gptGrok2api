@@ -108,10 +108,16 @@ class BackupTests(unittest.TestCase):
         cache = root / 'browser-cache/cloakbrowser/chromium-146.0.1'
         cache.mkdir(parents=True)
         (cache / 'chrome').write_text('chrome')
+        geoip = root / 'browser-cache/cloakbrowser/geoip'
+        geoip.mkdir(parents=True)
+        (geoip / 'GeoLite2-City.mmdb').write_bytes(b'mmdb')
         contents, _, _ = b.capture(root)
         self.assertFalse(any(name.startswith('data/browser-worker/cloakbrowser/')
                              for name in contents))
         self.assertFalse(any(name.startswith('browser-cache/') for name in contents))
+        self.assertEqual(b.MAX_BYTES, 64 * 1024 * 1024)
+        self.assertEqual(b.MAX_CORE_BYTES, 512 * 1024 ** 2)
+        self.assertEqual(b.MAX_FILES, 32000)
         (runtime.parent / 'unexpected-state').write_text('must reject')
         with self.assertRaisesRegex(b.BackupError, 'runtime (entry|cache member)'):
             b.capture(root)
