@@ -16,6 +16,11 @@ import (
 const MediaSessionReuseWindow = 5 * time.Minute
 const MediaSessionWarmLead = time.Minute
 
+// MediaSessionVideoMaxAge bounds reuse of a freshly collected, unused media
+// session for video submission. Older cached sessions are refreshed before
+// submitting to avoid upstream 408 rejections on aging ARP tokens.
+const MediaSessionVideoMaxAge = 30 * time.Second
+
 type mediaReadiness struct {
 	Revision    uint64
 	Fingerprint string
@@ -62,6 +67,10 @@ func mediaContextFingerprint(ctx context.Context, a Account) (string, bool) {
 }
 
 func (s *Store) mediaReadyLocked(ctx context.Context, a Account, minRemaining time.Duration, now time.Time) bool {
+	return s.mediaReadyWithMaxAgeLocked(ctx, a, minRemaining, 0, now)
+}
+
+func (s *Store) mediaReadyWithMaxAgeLocked(ctx context.Context, a Account, minRemaining, maxAge time.Duration, now time.Time) bool {
 	r, ok := s.mediaReady[a.ID]
 	if !ok || !a.Enabled || a.Status == "invalid" || a.Status == "submission_unknown" || a.ExpiresAt <= now.Add(time.Minute).Unix() || r.Revision != a.Revision || now.Before(r.ReadyAt) {
 		return false
@@ -72,6 +81,9 @@ func (s *Store) mediaReadyLocked(ctx context.Context, a Account, minRemaining ti
 	if !r.ReusableTo.After(now.Add(minRemaining)) {
 		return false
 	}
+	if maxAge > 0 && now.Sub(r.ReadyAt) > maxAge {
+		return false
+	}
 	fingerprint, selected := mediaContextFingerprint(ctx, a)
 	return selected && fingerprint == r.Fingerprint
 }
@@ -79,6 +91,12 @@ func (s *Store) mediaReadyLocked(ctx context.Context, a Account, minRemaining ti
 // MediaSessionReady checks only trusted in-process browser evidence. Imported
 // fields cannot warm the cache; restarting the process always starts cold.
 func (s *Store) MediaSessionReady(ctx context.Context, a Account, minRemaining time.Duration) bool {
+	return s.MediaSessionReadyWithMaxAge(ctx, a, minRemaining, 0)
+}
+
+// MediaSessionReadyWithMaxAge checks trusted in-process browser readiness while
+// optionally capping how old the cached session may be since ReadyAt.
+func (s *Store) MediaSessionReadyWithMaxAge(ctx context.Context, a Account, minRemaining, maxAge time.Duration) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	d, err := s.load()
@@ -87,7 +105,7 @@ func (s *Store) MediaSessionReady(ctx context.Context, a Account, minRemaining t
 	}
 	for _, current := range d.Accounts {
 		if current.ID == a.ID && current.Revision == a.Revision {
-			return s.mediaReadyLocked(ctx, current, minRemaining, time.Now())
+			return s.mediaReadyWithMaxAgeLocked(ctx, current, minRemaining, maxAge, time.Now())
 		}
 	}
 	return false

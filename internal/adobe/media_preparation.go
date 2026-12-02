@@ -33,17 +33,24 @@ func newMediaPreparationGuard(ctx context.Context, taskKey string, a Account) *m
 // Callers that must never start a foreground browser refresh should use
 // PrepareReadyMediaForTask instead.
 func (s *Store) PrepareMediaForTask(ctx context.Context, taskKey, accountID string, revision uint64) (Account, error) {
-	return s.prepareMediaForTask(ctx, taskKey, accountID, revision, false)
+	return s.prepareMediaForTask(ctx, taskKey, accountID, revision, false, 0)
+}
+
+// PrepareMediaForTaskWithMaxAge behaves like PrepareMediaForTask but refuses to
+// reuse a cached media session older than maxAge, collecting a fresh session
+// instead when the cache has aged past that bound.
+func (s *Store) PrepareMediaForTaskWithMaxAge(ctx context.Context, taskKey, accountID string, revision uint64, maxAge time.Duration) (Account, error) {
+	return s.prepareMediaForTask(ctx, taskKey, accountID, revision, false, maxAge)
 }
 
 // PrepareReadyMediaForTask consumes only an already warmed media session. If
 // the cache expired after reservation, it returns session_not_ready without
 // launching browser-worker; the background scheduler will refresh the account.
 func (s *Store) PrepareReadyMediaForTask(ctx context.Context, taskKey, accountID string, revision uint64) (Account, error) {
-	return s.prepareMediaForTask(ctx, taskKey, accountID, revision, true)
+	return s.prepareMediaForTask(ctx, taskKey, accountID, revision, true, 0)
 }
 
-func (s *Store) prepareMediaForTask(ctx context.Context, taskKey, accountID string, revision uint64, requireReady bool) (Account, error) {
+func (s *Store) prepareMediaForTask(ctx context.Context, taskKey, accountID string, revision uint64, requireReady bool, maxAge time.Duration) (Account, error) {
 	if ctx.Err() != nil {
 		return Account{}, &Error{Stage: "media_prepare", Code: "cancelled"}
 	}
@@ -77,7 +84,7 @@ func (s *Store) prepareMediaForTask(ctx context.Context, taskKey, accountID stri
 		s.mu.Unlock()
 		return a, ErrBusy
 	}
-	if s.mediaReadyLocked(ctx, a, 0, time.Now()) {
+	if s.mediaReadyWithMaxAgeLocked(ctx, a, 0, maxAge, time.Now()) {
 		if d.PreparedMediaTasks == nil {
 			d.PreparedMediaTasks = map[string]uint64{}
 		}

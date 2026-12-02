@@ -226,9 +226,11 @@ func (s *Server) generateAdobeImageData(r *http.Request, ctx context.Context, se
 	}
 	s.stageRequestMonitor(r, "image_starting_generation", 35, nil)
 	job, err := s.adobeClient.SubmitImage(ctx, selected.Adobe, request)
+	// Always consume the in-process media session once a submit POST is sent so
+	// subsequent tasks cannot reuse an already-spent or aging ARP token.
+	s.adobeStore.InvalidateMediaSession(selected.Adobe.ID, selected.Adobe.Revision)
 	s.enrichRequestMonitor(r, map[string]any{"metrics": adobeSubmissionMetrics(job)})
 	if err != nil {
-		s.adobeStore.InvalidateMediaSession(selected.Adobe.ID, selected.Adobe.Revision)
 		if stateErr := s.adobeSubmissionFailed(selected.Key, job, err); stateErr != nil {
 			return nil, &protocol.UpstreamError{Status: upstreamStatus(adobeAPIError(err)), Message: adobe.SafeError(err) + "; upstream request state could not be saved; automatic resubmission disabled"}
 		}
@@ -480,6 +482,26 @@ func (s *Server) resumeAdobeImageTask(task *imageTaskState) bool {
 	return true
 }
 
+const adobeVideoFast408MaxElapsed = 5 * time.Second
+
+func adobeFast408Diagnostic(handle adobe.Job, err error) (*adobe.SubmissionDiagnostic, bool) {
+	if handle.PollURL != "" {
+		return nil, false
+	}
+	var upstream *adobe.Error
+	if !errors.As(err, &upstream) || upstream.Stage != "submit" || upstream.Status != http.StatusRequestTimeout || upstream.Code != "timeout_error" {
+		return nil, false
+	}
+	d := handle.SubmissionDiagnostic
+	if d == nil {
+		d = upstream.Diagnostic
+	}
+	if d == nil || !d.ResponseReceived || d.ElapsedMS < 0 || d.ElapsedMS >= adobeVideoFast408MaxElapsed.Milliseconds() {
+		return nil, false
+	}
+	return d, true
+}
+
 func (s *Server) runAdobeVideoJob(job *videoJob, prompt string, options videoOptions, inputs []provider.OpenAIImageInput) {
 	s.videoMu.Lock()
 	if job.recovering || job.Route != nil {
@@ -490,7 +512,7 @@ func (s *Server) runAdobeVideoJob(job *videoJob, prompt string, options videoOpt
 	s.videoMu.Unlock()
 	defer func() { s.videoMu.Lock(); job.recovering = false; s.videoMu.Unlock() }()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
+	baseCtx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
 	defer cancel()
 	request, err := adobeVideoRequest(job.Model, prompt, options, inputs)
 	if err != nil {
@@ -502,7 +524,7 @@ func (s *Server) runAdobeVideoJob(job *videoJob, prompt string, options videoOpt
 		return
 	}
 	key := "video-" + job.ID
-	a, selectedContext, err := s.reserveAdobeMediaForModel(ctx, key, job.Model)
+	a, selectedContext, err := s.reserveAdobeMediaForModel(baseCtx, key, job.Model)
 	if err != nil {
 		code := "no_available_account"
 		var upstream *adobe.Error
@@ -514,108 +536,142 @@ func (s *Server) runAdobeVideoJob(job *videoJob, prompt string, options videoOpt
 		s.setVideoStatus(job, "failed", 0, map[string]any{"code": code, "message": adobe.SafeError(err)})
 		return
 	}
-	ctx = selectedContext
-	s.enrichAdobeMonitorCall(job.ID, a)
-	s.enrichAdobeMonitorEgress(job.ID, selectedContext)
 	m, _ := model.AdobeModel(job.Model)
-	s.videoMu.Lock()
-	job.Route = &mediaRoute{Channel: "adobe", AccountID: a.ID, UpstreamModel: m.ModelID + "/" + m.ModelVersion, Stage: "selected", JobKey: key}
-	err = s.saveVideoCheckpointLocked(job)
-	s.videoMu.Unlock()
-	if err != nil {
-		s.adobeStore.ReleaseUnsubmittedTask(key, a.ID)
-		s.setVideoStatus(job, "failed", 0, map[string]any{"code": "storage_failed", "message": "could not persist selected channel"})
-		return
-	}
-	s.videoMu.Lock()
-	job.Route.Stage = "media_session_preparing"
-	s.videoMu.Unlock()
-	if !s.videoStage(job, "media_session_preparing", nil) {
-		err = errors.New("could not persist media preparation state")
-		s.setVideoStatus(job, "failed", 0, map[string]any{"code": "storage_failed", "message": s.adobeMediaPreparationError(key, a.ID, err).Error()})
-		return
-	}
-	prepareStarted := time.Now()
-	wasReady := s.adobeStore.MediaSessionReady(ctx, a, 0)
-	fresh, err := s.adobeStore.PrepareMediaForTask(ctx, key, a.ID, a.Revision)
-	s.monitor.enrich(job.ID, map[string]any{"metrics": map[string]any{"media_session_cache_hit": wasReady, "media_session_prepare_ms": time.Since(prepareStarted).Milliseconds()}})
-	if err != nil {
-		if diagnostic := adobe.MediaDiagnosticFromError(err); diagnostic != nil {
-			s.monitor.enrich(job.ID, map[string]any{"metrics": map[string]any{"media_session_diagnostic": diagnostic}})
-		}
-		s.setVideoStatus(job, "failed", 0, map[string]any{"code": "media_session_prepare_failed", "message": s.adobeMediaPreparationError(key, a.ID, err).Error()})
-		return
-	}
-	a = fresh
-	if !s.videoStage(job, "adobe_preflight", nil) {
-		return
-	}
-	preflightStarted := time.Now()
-	permission, preflightErr := s.adobeClient.PreflightVideo(ctx, a, request)
-	preflightMS := time.Since(preflightStarted).Milliseconds()
-	s.monitor.enrich(job.ID, map[string]any{"metrics": map[string]any{"adobe_preflight_ms": preflightMS}})
-	if preflightErr != nil {
-		err := preflightErr
-		if diagnostic := adobe.PreflightDiagnosticFromError(err); diagnostic != nil {
-			s.monitor.enrich(job.ID, map[string]any{"metrics": map[string]any{"adobe_preflight_diagnostic": diagnostic}})
-		}
-		s.invalidateRejectedAdobeMediaSession(a, err)
-		s.adobeStore.Release(key)
-		s.setVideoStatus(job, "failed", 0, map[string]any{"code": "free_generation_unavailable", "message": adobe.SafeError(err)})
-		return
-	}
-	s.videoMu.Lock()
-	job.Route.Stage = "submit_started"
-	err = s.saveVideoCheckpointLocked(job)
-	s.videoMu.Unlock()
-	if err != nil {
-		s.adobeStore.Release(key)
-		s.setVideoStatus(job, "failed", 0, map[string]any{"code": "storage_failed", "message": "could not persist submission state"})
-		return
-	}
-	s.monitor.enrich(job.ID, map[string]any{"media_channel": "adobe", "upstream_model": m.ModelID + "/" + m.ModelVersion, "generate_audio": options.GenerateAudio, "reference_count": len(inputs)})
-	session := map[string]any{"credential_revision": a.Revision, "preflight_resource": permission.ResourceType}
-	switch a.MediaSessionARPMode {
-	case "present", "omitted":
-		session["arp_mode"] = a.MediaSessionARPMode
-	}
-	if age := time.Now().Unix() - a.MediaSessionUpdatedAt; a.MediaSessionUpdatedAt > 0 && age >= 0 {
-		session["age_seconds"] = age
-	}
-	if !s.videoStage(job, "adobe_submit", map[string]any{"adobe_video_submit_session": session}) {
-		return
-	}
-	s.setVideoStatus(job, "in_progress", 1, nil)
-	handle, err := s.adobeClient.SubmitVideo(ctx, a, request)
-	s.monitor.enrich(job.ID, map[string]any{"metrics": adobeSubmissionMetrics(handle)})
-	if err != nil {
-		s.adobeStore.InvalidateMediaSession(a.ID, a.Revision)
-		if stateErr := s.adobeSubmissionFailed(key, handle, err); stateErr != nil {
-			s.setVideoStatus(job, "failed", 0, map[string]any{"code": "storage_failed", "message": adobe.SafeError(err) + "; upstream request state could not be saved; automatic resubmission disabled"})
+	for attempt := 0; attempt < 2; attempt++ {
+		attemptCtx := selectedContext
+		s.enrichAdobeMonitorCall(job.ID, a)
+		s.enrichAdobeMonitorEgress(job.ID, attemptCtx)
+		s.videoMu.Lock()
+		job.Route = &mediaRoute{Channel: "adobe", AccountID: a.ID, UpstreamModel: m.ModelID + "/" + m.ModelVersion, Stage: "selected", JobKey: key}
+		err = s.saveVideoCheckpointLocked(job)
+		s.videoMu.Unlock()
+		if err != nil {
+			s.adobeStore.ReleaseUnsubmittedTask(key, a.ID)
+			s.setVideoStatus(job, "failed", 0, map[string]any{"code": "storage_failed", "message": "could not persist selected channel"})
 			return
 		}
-		failure := map[string]any{"code": "upstream_submit_failed", "message": adobe.SafeError(err)}
-		if diagnostic := handle.SubmissionDiagnostic; diagnostic != nil {
-			failure["upstream_status"] = diagnostic.HTTPStatus
+		s.videoMu.Lock()
+		job.Route.Stage = "media_session_preparing"
+		s.videoMu.Unlock()
+		if !s.videoStage(job, "media_session_preparing", nil) {
+			err = errors.New("could not persist media preparation state")
+			s.setVideoStatus(job, "failed", 0, map[string]any{"code": "storage_failed", "message": s.adobeMediaPreparationError(key, a.ID, err).Error()})
+			return
 		}
-		s.setVideoStatus(job, "failed", 0, failure)
+		prepareStarted := time.Now()
+		wasReady := s.adobeStore.MediaSessionReadyWithMaxAge(attemptCtx, a, 0, adobe.MediaSessionVideoMaxAge)
+		fresh, err := s.adobeStore.PrepareMediaForTaskWithMaxAge(attemptCtx, key, a.ID, a.Revision, adobe.MediaSessionVideoMaxAge)
+		s.monitor.enrich(job.ID, map[string]any{"metrics": map[string]any{"media_session_cache_hit": wasReady, "media_session_prepare_ms": time.Since(prepareStarted).Milliseconds()}})
+		if err != nil {
+			if diagnostic := adobe.MediaDiagnosticFromError(err); diagnostic != nil {
+				s.monitor.enrich(job.ID, map[string]any{"metrics": map[string]any{"media_session_diagnostic": diagnostic}})
+			}
+			s.setVideoStatus(job, "failed", 0, map[string]any{"code": "media_session_prepare_failed", "message": s.adobeMediaPreparationError(key, a.ID, err).Error()})
+			return
+		}
+		a = fresh
+		if !s.videoStage(job, "adobe_preflight", nil) {
+			return
+		}
+		preflightStarted := time.Now()
+		permission, preflightErr := s.adobeClient.PreflightVideo(attemptCtx, a, request)
+		preflightMS := time.Since(preflightStarted).Milliseconds()
+		s.monitor.enrich(job.ID, map[string]any{"metrics": map[string]any{"adobe_preflight_ms": preflightMS}})
+		if preflightErr != nil {
+			err := preflightErr
+			if diagnostic := adobe.PreflightDiagnosticFromError(err); diagnostic != nil {
+				s.monitor.enrich(job.ID, map[string]any{"metrics": map[string]any{"adobe_preflight_diagnostic": diagnostic}})
+			}
+			s.invalidateRejectedAdobeMediaSession(a, err)
+			s.adobeStore.Release(key)
+			s.setVideoStatus(job, "failed", 0, map[string]any{"code": "free_generation_unavailable", "message": adobe.SafeError(err)})
+			return
+		}
+		s.videoMu.Lock()
+		job.Route.Stage = "submit_started"
+		err = s.saveVideoCheckpointLocked(job)
+		s.videoMu.Unlock()
+		if err != nil {
+			s.adobeStore.Release(key)
+			s.setVideoStatus(job, "failed", 0, map[string]any{"code": "storage_failed", "message": "could not persist submission state"})
+			return
+		}
+		s.monitor.enrich(job.ID, map[string]any{"media_channel": "adobe", "upstream_model": m.ModelID + "/" + m.ModelVersion, "generate_audio": options.GenerateAudio, "reference_count": len(inputs)})
+		session := map[string]any{"credential_revision": a.Revision, "preflight_resource": permission.ResourceType}
+		switch a.MediaSessionARPMode {
+		case "present", "omitted":
+			session["arp_mode"] = a.MediaSessionARPMode
+		}
+		if age := time.Now().Unix() - a.MediaSessionUpdatedAt; a.MediaSessionUpdatedAt > 0 && age >= 0 {
+			session["age_seconds"] = age
+		}
+		if !s.videoStage(job, "adobe_submit", map[string]any{"adobe_video_submit_session": session}) {
+			return
+		}
+		s.setVideoStatus(job, "in_progress", 1, nil)
+		handle, err := s.adobeClient.SubmitVideo(attemptCtx, a, request)
+		// Always invalidate the cached media session once a video submit POST is
+		// issued so subsequent tasks never reuse a consumed ARP token.
+		s.adobeStore.InvalidateMediaSession(a.ID, a.Revision)
+		s.monitor.enrich(job.ID, map[string]any{"metrics": adobeSubmissionMetrics(handle)})
+		if err != nil {
+			if stateErr := s.adobeSubmissionFailed(key, handle, err); stateErr != nil {
+				s.setVideoStatus(job, "failed", 0, map[string]any{"code": "storage_failed", "message": adobe.SafeError(err) + "; upstream request state could not be saved; automatic resubmission disabled"})
+				return
+			}
+			// On a sub-5s HTTP 408 timeout_error without a poll URL, preserve the
+			// original account's submission_unknown lock for reconciliation and try
+			// once on a different eligible account.
+			if attempt == 0 && baseCtx.Err() == nil {
+				if fastDiag, ok := adobeFast408Diagnostic(handle, err); ok {
+					retryKey := key + "-retry1"
+					nextAccount, nextCtx, retryErr := s.reserveAdobeMediaForModel(baseCtx, retryKey, job.Model)
+					if retryErr == nil && nextAccount.ID != a.ID {
+						s.monitor.enrich(job.ID, map[string]any{"metrics": map[string]any{
+							"adobe_submit_retry_count":        1,
+							"adobe_submit_retry_reason":       "fast_408_timeout_error",
+							"adobe_retry_previous_account_id": a.AccountID,
+							"adobe_retry_previous_request_id": handle.RequestID,
+							"adobe_retry_previous_elapsed_ms": fastDiag.ElapsedMS,
+						}})
+						a, selectedContext, key = nextAccount, nextCtx, retryKey
+						continue
+					}
+					if retryErr == nil && nextAccount.ID == a.ID {
+						_ = s.adobeStore.ReleaseUnsubmittedTask(retryKey, nextAccount.ID)
+					}
+				}
+			}
+			if attempt > 0 {
+				s.monitor.enrich(job.ID, map[string]any{"metrics": map[string]any{"adobe_submit_retry_outcome": "failed"}})
+			}
+			failure := map[string]any{"code": "upstream_submit_failed", "message": adobe.SafeError(err)}
+			if diagnostic := handle.SubmissionDiagnostic; diagnostic != nil {
+				failure["upstream_status"] = diagnostic.HTTPStatus
+			}
+			s.setVideoStatus(job, "failed", 0, failure)
+			return
+		}
+		if attempt > 0 {
+			s.monitor.enrich(job.ID, map[string]any{"metrics": map[string]any{"adobe_submit_retry_outcome": "succeeded"}})
+		}
+		if err = s.adobeStore.SaveJob(key, handle); err != nil {
+			s.adobeStore.MarkUnknown(key)
+			s.setVideoStatus(job, "failed", 0, map[string]any{"code": "storage_failed", "message": "upstream task handle could not be saved; automatic resubmission disabled"})
+			return
+		}
+		s.queueAdobeSubmittedQuota(attemptCtx, a, key)
+		s.videoMu.Lock()
+		job.Route.Stage = "polling"
+		err = s.saveVideoCheckpointLocked(job)
+		s.videoMu.Unlock()
+		if err != nil {
+			s.setVideoStatus(job, "failed", 0, map[string]any{"code": "storage_failed", "message": "could not persist task state"})
+			return
+		}
+		s.finishAdobeVideo(attemptCtx, job, a, handle)
 		return
 	}
-	if err = s.adobeStore.SaveJob(key, handle); err != nil {
-		s.adobeStore.MarkUnknown(key)
-		s.setVideoStatus(job, "failed", 0, map[string]any{"code": "storage_failed", "message": "upstream task handle could not be saved; automatic resubmission disabled"})
-		return
-	}
-	s.queueAdobeSubmittedQuota(ctx, a, key)
-	s.videoMu.Lock()
-	job.Route.Stage = "polling"
-	err = s.saveVideoCheckpointLocked(job)
-	s.videoMu.Unlock()
-	if err != nil {
-		s.setVideoStatus(job, "failed", 0, map[string]any{"code": "storage_failed", "message": "could not persist task state"})
-		return
-	}
-	s.finishAdobeVideo(ctx, job, a, handle)
 }
 func (s *Server) finishAdobeVideo(ctx context.Context, job *videoJob, a adobe.Account, handle adobe.Job) {
 	// A persisted rejection only needs local settlement. Completed jobs still
