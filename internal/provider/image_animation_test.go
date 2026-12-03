@@ -143,7 +143,16 @@ func TestDirectImageEmptyConduitOnlyOnSuccessfulPrepare(t *testing.T) {
 		{"gpt-image-2.5-unknown", `{"status":"ok","conduit_token":null}`, false},
 		{"gpt-image-2.6-sunburst", `{"status":"ok","conduit_token":null}`, true},
 		{"gpt-image-2.6-flare", `{"status":"ok","conduit_token":""}`, true},
-		{"gpt-image-2", `{"status":"ok","conduit_token":null}`, false},
+		{"gpt-image-2", `{"status":"ok","conduit_token":null}`, true},
+		{"gpt-image-2", `{"status":"failed","conduit_token":null}`, false},
+		{"gpt-image-2", `{"status":"ok","error":{"code":"denied"}}`, false},
+		{"gpt-image-2", `{"status":"ok","detail":"rate_limited"}`, false},
+		{"gpt-image-2", `{}`, false},
+		{"gpt-6", `{"status":"ok","conduit_token":null}`, true},
+		{"gpt-6", `{"status":"ok","conduit_token":""}`, true},
+		{"gpt-6", `{"status":"failed","conduit_token":null}`, false},
+		{"gpt-6", `{}`, false},
+		{"gpt-5-3", `{"status":"ok","conduit_token":null}`, true},
 		{"gpt-image-2.6-sunburst", `{"status":"failed","conduit_token":null}`, false},
 		{"gpt-image-2.6-sunburst", `{"status":"ok","error":{"code":"denied"}}`, false},
 		{"gpt-image-2.6-sunburst", `{}`, false},
@@ -157,5 +166,28 @@ func TestDirectImageEmptyConduitOnlyOnSuccessfulPrepare(t *testing.T) {
 				t.Fatalf("incorrect prepare result: %v", err)
 			}
 		})
+	}
+}
+
+func TestImagePrepareNoConduitErrorDiagnosticsSanitized(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, `{"status":"failed","conduit_token":null,"error":{"message":"blocked for person@example.test Bearer secret-token-value https://internal.example/path"}}`)
+	}))
+	defer srv.Close()
+	client := NewOpenAIImage(srv.URL, srv.Client(), nil, time.Second)
+	_, err := client.prepare(context.Background(), accounts.Account{Token: "opaque-account-token"}, openAIRequirements{}, "test", "gpt-6")
+	if err == nil {
+		t.Fatal("expected prepare error")
+	}
+	msg := err.Error()
+	for _, want := range []string{"OpenAI image prepare returned no conduit token", "status=failed", "keys=conduit_token,error,status", "model=gpt-6"} {
+		if !strings.Contains(msg, want) {
+			t.Fatalf("missing %q in %q", want, msg)
+		}
+	}
+	for _, secret := range []string{"person@example.test", "secret-token-value", "https://internal.example/path", "opaque-account-token"} {
+		if strings.Contains(msg, secret) {
+			t.Fatalf("secret %q leaked in %q", secret, msg)
+		}
 	}
 }

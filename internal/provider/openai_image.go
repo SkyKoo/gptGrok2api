@@ -565,14 +565,82 @@ func (o *OpenAIImage) prepare(ctx context.Context, account accounts.Account, req
 	}
 	token := stringValue(value["conduit_token"])
 	if token == "" {
-		// Explicit 2.5/2.6 Web routes can return {status:"ok",conduit_token:null}. This is not
-		// an authentication bypass: only that exact successful envelope is accepted.
-		if IsDirectOpenAIImageModel(model) && value["status"] == "ok" && value["error"] == nil {
+		// ChatGPT Web image routes (explicit 2.5/2.6 routes and configurable conversation
+		// models such as gpt-6 / gpt-5-3 used by gpt-image-2) can return {status:"ok",conduit_token:null}.
+		// This is not an authentication bypass: only an explicit status=="ok" envelope with
+		// no error or detail is accepted, and /backend-api/f/conversation still sends full auth & Sentinel headers.
+		if openAIImagePrepareEmptyConduitOK(model, value) {
 			return "", nil
 		}
-		return "", fmt.Errorf("OpenAI image prepare returned no conduit token")
+		return "", openAIImagePrepareNoConduitError(model, value, webSessionSecrets(account.Fields, account.Token)...)
 	}
 	return token, nil
+}
+
+func openAIImagePrepareEmptyConduitOK(model string, value map[string]any) bool {
+	trimmed := strings.ToLower(strings.TrimSpace(model))
+	if trimmed == "" {
+		return false
+	}
+	if strings.HasPrefix(trimmed, "gpt-image-") && trimmed != "gpt-image-2" && !IsDirectOpenAIImageModel(trimmed) {
+		return false
+	}
+	return value["status"] == "ok" && value["error"] == nil && value["detail"] == nil
+}
+
+func openAIImagePrepareNoConduitError(model string, value map[string]any, secrets ...string) error {
+	keys := make([]string, 0, len(value))
+	for key := range value {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	if len(keys) > 12 {
+		keys = append(keys[:12], "...")
+	}
+	parts := []string{}
+	if status := strings.TrimSpace(stringValue(value["status"])); status != "" {
+		parts = append(parts, "status="+sanitizePrepareDiagnostic(status, secrets...))
+	}
+	if reason := openAIImagePrepareFailureDetail(value); reason != "" {
+		parts = append(parts, "detail="+sanitizePrepareDiagnostic(reason, secrets...))
+	}
+	if len(keys) > 0 {
+		parts = append(parts, "keys="+strings.Join(keys, ","))
+	} else {
+		parts = append(parts, "keys=none")
+	}
+	if trimmed := strings.TrimSpace(model); trimmed != "" {
+		parts = append(parts, "model="+trimmed)
+	}
+	return fmt.Errorf("OpenAI image prepare returned no conduit token (%s)", strings.Join(parts, "; "))
+}
+
+func openAIImagePrepareFailureDetail(value map[string]any) string {
+	if errMap, ok := value["error"].(map[string]any); ok {
+		if msg := firstStringValue(errMap, "message", "code", "type"); msg != "" {
+			return msg
+		}
+	} else if msg := strings.TrimSpace(stringValue(value["error"])); msg != "" {
+		return msg
+	}
+	if detailMap, ok := value["detail"].(map[string]any); ok {
+		if msg := firstStringValue(detailMap, "message", "code", "type"); msg != "" {
+			return msg
+		}
+	} else if msg := strings.TrimSpace(stringValue(value["detail"])); msg != "" {
+		return msg
+	}
+	return ""
+}
+
+func sanitizePrepareDiagnostic(raw string, secrets ...string) string {
+	cleaned := strings.TrimPrefix(imageErrorDetail(raw, secrets...).Message, imageTerminalPrefix)
+	cleaned = strings.Join(strings.Fields(cleaned), " ")
+	runes := []rune(cleaned)
+	if len(runes) > 120 {
+		return string(runes[:120]) + "…"
+	}
+	return cleaned
 }
 
 func (o *OpenAIImage) start(ctx context.Context, account accounts.Account, requirements openAIRequirements, conduit, prompt, model, size, quality string, references []openAIImageReference, masks ...openAIImageReference) (string, []string, error) {
