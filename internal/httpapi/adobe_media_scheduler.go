@@ -68,6 +68,13 @@ func (s *Server) adobeSubmittedQuotaScheduler() {
 		case <-s.adobeSubmittedQuotas.wake:
 		}
 		for {
+			for s.backupQuietActive() {
+				select {
+				case <-s.probeStop:
+					return
+				case <-time.After(250 * time.Millisecond):
+				}
+			}
 			job, ok := s.adobeSubmittedQuotas.next()
 			if !ok {
 				break

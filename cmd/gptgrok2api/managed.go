@@ -40,7 +40,17 @@ func managedMain() {
 		if err := app.DeploymentReady(); err != nil {
 			return nil, err
 		}
-		return &rolling.Application{Handler: app.Handler(), Pause: app.PauseDeployment, Status: app.DeploymentStatus, Start: app.StartWorkers, Shutdown: app.ShutdownRegistration, Seal: app.SealDeployment}, nil
+		return &rolling.Application{
+			Handler:           app.Handler(),
+			Pause:             app.PauseDeployment,
+			Status:            app.DeploymentStatus,
+			Start:             app.StartWorkers,
+			Shutdown:          app.ShutdownRegistration,
+			Seal:              app.SealDeployment,
+			BackupQuietBegin:  app.BeginBackupQuiet,
+			BackupQuietEnd:    app.EndBackupQuiet,
+			BackupQuietStatus: app.BackupQuietStatus,
+		}, nil
 	})
 	if err != nil {
 		log.Fatal(err)

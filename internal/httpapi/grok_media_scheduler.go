@@ -78,6 +78,9 @@ func (s *Server) refreshGrokMediaQuotas(ctx context.Context, onDemand bool, inte
 	if _, err := os.Stat(filepath.Join(s.cfg.DataDir, "cfm-maintenance")); !os.IsNotExist(err) {
 		return
 	}
+	if !onDemand && s.backupQuietActive() {
+		return
+	}
 	rows, _, err := s.grokRuntimeStore.AccountSnapshot()
 	if err != nil {
 		return
@@ -97,6 +100,9 @@ func (s *Server) refreshGrokMediaQuotas(ctx context.Context, onDemand bool, inte
 			return
 		}
 		if _, err := os.Stat(filepath.Join(s.cfg.DataDir, "cfm-maintenance")); !os.IsNotExist(err) {
+			return
+		}
+		if !onDemand && s.backupQuietActive() {
 			return
 		}
 		if !boolValue(row["enabled"], true) || accounts.IsAbnormal(row) {

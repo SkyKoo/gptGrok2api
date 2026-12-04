@@ -1,6 +1,8 @@
 """Offline guards for persisted-state selection and cloud archive validation."""
 import importlib.util
+import contextlib
 from contextlib import ExitStack
+import datetime as dt
 import io
 import json
 import os
@@ -178,6 +180,7 @@ class BackupTests(unittest.TestCase):
             return descriptor
 
         with patch.object(b, 'SOURCE', root), patch.object(b.os, 'open', replace_after_open), \
+             patch.object(b, 'backup_quiet_window', return_value=contextlib.nullcontext()), \
              patch.object(b, 'snapshot_once', wraps=b.snapshot_once) as collect, \
              patch.object(b, 'pg_guard', return_value={}) as guard, \
              patch.object(b, 'pg_command', return_value=b'PGDMP-fixture'), \
@@ -221,7 +224,7 @@ class BackupTests(unittest.TestCase):
 
                 def disappear_after_listing(descriptor):
                     names = original(descriptor)
-                    if os.fstat(descriptor).st_ino == inode:
+                    if isinstance(descriptor, int) and os.fstat(descriptor).st_ino == inode:
                         victim.rmdir() if kind == 'browser_provider' else victim.unlink()
                     return names
 
@@ -261,6 +264,7 @@ class BackupTests(unittest.TestCase):
         changed = dict(stamps, changed=('changed',))
         captures = [(contents, manifest, stamps), (contents, manifest, changed)] * 3
         with patch.object(b, 'capture', side_effect=captures) as capture, \
+             patch.object(b, 'backup_quiet_window', return_value=contextlib.nullcontext()), \
              patch.object(b, 'pg_guard', return_value={}), \
              patch.object(b, 'pg_command', return_value=b'PGDMP-fixture'), \
              patch.object(b, 'redis_snapshot', return_value=b'REDIS-fixture'), \
@@ -274,6 +278,7 @@ class BackupTests(unittest.TestCase):
         root = self.fixture()
         guards = [{'rows_sha256': 'before'}, {'rows_sha256': 'after'}] * 3
         with patch.object(b, 'SOURCE', root), patch.object(b, 'pg_guard', side_effect=guards) as guard, \
+             patch.object(b, 'backup_quiet_window', return_value=contextlib.nullcontext()), \
              patch.object(b, 'pg_command', return_value=b'PGDMP-fixture'), \
              patch.object(b, 'redis_snapshot', return_value=b'REDIS-fixture'), \
              patch.object(b.time, 'sleep') as delay, patch.object(b, 'emit'), \
@@ -306,6 +311,7 @@ class BackupTests(unittest.TestCase):
                 elif failure == 'missing_required_config':
                     (root / '.env').unlink()
                 contexts.enter_context(patch.object(b, 'SOURCE', root))
+                contexts.enter_context(patch.object(b, 'backup_quiet_window', return_value=contextlib.nullcontext()))
                 collect = contexts.enter_context(patch.object(b, 'snapshot_once', wraps=b.snapshot_once))
                 delay = contexts.enter_context(patch.object(b.time, 'sleep'))
                 with self.assertRaises(expected):
@@ -326,6 +332,7 @@ class BackupTests(unittest.TestCase):
             return value
 
         with patch.object(b, 'SOURCE', root), patch.object(b, 'signature', replace_with_link), \
+             patch.object(b, 'backup_quiet_window', return_value=contextlib.nullcontext()), \
              patch.object(b, 'snapshot_once', wraps=b.snapshot_once) as collect, \
              patch.object(b.time, 'sleep') as delay, self.assertRaises(OSError):
             b.snapshot()
@@ -404,6 +411,67 @@ class BackupTests(unittest.TestCase):
             b.wait_backup(5, 12)
         self.assertIn('id>?', rows.assert_query[0])
         self.assertEqual(rows.assert_query[1], (5, 12))
+
+    def test_backup_quiet_window_waits_for_drain_and_always_releases(self):
+        root = self.fixture()
+        expires = (dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=55)).isoformat()
+        calls = []
+
+        def fake_control(container, path, body=None, timeout=10):
+            calls.append((container, path, body))
+            if path == '/backup-quiet' and body is not None:
+                return {'active': True, 'token': 'tok-abc', 'busy': 2, 'expires_at': expires}
+            if path == '/backup-quiet' and body is None:
+                return {'active': True, 'busy': 0, 'expires_at': expires}
+            if path == '/backup-quiet/release':
+                return {'active': False, 'busy': 0}
+            raise AssertionError(f'unexpected control call: {path}')
+
+        with patch.object(b, 'active_writer_container', return_value='gptgrok2api-green-1'), \
+             patch.object(b, 'control_request', side_effect=fake_control), \
+             patch.object(b.time, 'sleep'):
+            with self.assertRaisesRegex(RuntimeError, 'body-error'):
+                with b.backup_quiet_window(root):
+                    raise RuntimeError('body-error')
+
+        self.assertEqual([c[1] for c in calls], ['/backup-quiet', '/backup-quiet', '/backup-quiet/release'])
+        self.assertEqual(calls[0][2], {'ttl_seconds': b.BACKUP_QUIET_TTL_SECONDS})
+        self.assertEqual(calls[2][2], {'token': 'tok-abc'})
+
+    def test_backup_quiet_window_drain_timeout_is_transient_and_releases(self):
+        root = self.fixture()
+        calls = []
+
+        def fake_control(container, path, body=None, timeout=10):
+            calls.append(path)
+            if path == '/backup-quiet' and body is not None:
+                return {'active': True, 'token': 'tok-timeout', 'busy': 1}
+            if path == '/backup-quiet':
+                return {'active': True, 'busy': 1}
+            return {'active': False}
+
+        with patch.object(b, 'active_writer_container', return_value='gptgrok2api-green-1'), \
+             patch.object(b, 'control_request', side_effect=fake_control), \
+             patch.object(b.time, 'monotonic', side_effect=[0.0, 0.5, 31.0]), \
+             patch.object(b.time, 'sleep'):
+            with self.assertRaisesRegex(b.SnapshotChanged, 'remained busy'):
+                with b.backup_quiet_window(root, drain_timeout=30):
+                    pass
+
+        self.assertEqual(calls[-1], '/backup-quiet/release')
+
+    def test_active_writer_container_requires_unique_unpaused_writer(self):
+        with patch.object(b, 'run', return_value=b'gptgrok2api-green-1\n'), \
+             patch.object(b, 'control_request', return_value={'phase': 'active', 'writer_lease': True, 'paused': False}):
+            self.assertEqual(b.active_writer_container(), 'gptgrok2api-green-1')
+        with patch.object(b, 'run', return_value=b'gptgrok2api-green-1\n'), \
+             patch.object(b, 'control_request', return_value={'phase': 'active', 'writer_lease': True, 'paused': True}):
+            with self.assertRaisesRegex(b.BackupError, 'paused'):
+                b.active_writer_container()
+        with patch.object(b, 'run', return_value=b'gptgrok2api-blue-1\ngptgrok2api-green-1\n'), \
+             patch.object(b, 'control_request', return_value={'phase': 'active', 'writer_lease': True, 'paused': False}):
+            with self.assertRaisesRegex(b.BackupError, 'multiple'):
+                b.active_writer_container()
 
 
 if __name__ == '__main__':

@@ -407,3 +407,149 @@ func TestBootstrapQueuesAreBoundedWhileOldDiskWriterSeals(t *testing.T) {
 		t.Fatal(code)
 	}
 }
+
+func TestControlBackupQuietEndpointsDoNotPersistState(t *testing.T) {
+	dir := t.TempDir()
+	leasePath := filepath.Join(dir, "lock")
+	statePath := filepath.Join(dir, "state.json")
+	var quietActive atomic.Bool
+	var quietToken string
+	var jobs atomic.Int32
+
+	i, err := NewInstance(leasePath, statePath, func() (*Application, error) {
+		app := fakeApp(http.NotFoundHandler(), &jobs)
+		app.BackupQuietStatus = func() map[string]any {
+			return map[string]any{"active": quietActive.Load(), "busy": int(jobs.Load())}
+		}
+		app.BackupQuietBegin = func(ttl time.Duration) (map[string]any, error) {
+			if quietActive.Load() {
+				return nil, context.DeadlineExceeded
+			}
+			quietToken = "tok-123"
+			quietActive.Store(true)
+			return map[string]any{"active": true, "token": quietToken, "busy": int(jobs.Load())}, nil
+		}
+		app.BackupQuietEnd = func(token string) (map[string]any, error) {
+			if quietActive.Load() && token != quietToken {
+				return nil, context.Canceled
+			}
+			quietActive.Store(false)
+			return map[string]any{"active": false, "busy": int(jobs.Load())}, nil
+		}
+		return app, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := i.Activate(); err != nil {
+		t.Fatal(err)
+	}
+	defer i.lease.Close()
+
+	ctrl := httptest.NewServer(i.Control())
+	defer ctrl.Close()
+
+	// Paused instance must reject POST /backup-quiet with 409.
+	res, err := http.Post(ctrl.URL+"/backup-quiet", "application/json", strings.NewReader(`{"ttl_seconds":30}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != 409 {
+		t.Fatalf("expected 409 when paused, got %d", res.StatusCode)
+	}
+
+	if err := i.Pause(false); err != nil {
+		t.Fatal(err)
+	}
+	beforeRaw, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	beforeInfo, err := os.Stat(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Out-of-range TTL is rejected with 400.
+	res, err = http.Post(ctrl.URL+"/backup-quiet", "application/json", strings.NewReader(`{"ttl_seconds":120}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != 400 {
+		t.Fatalf("expected 400 for ttl>90, got %d", res.StatusCode)
+	}
+
+	// Acquire succeeds and does not mark instance paused or touch statePath.
+	res, err = http.Post(ctrl.URL+"/backup-quiet", "application/json", strings.NewReader(`{"ttl_seconds":45}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var acquired map[string]any
+	if err := json.NewDecoder(res.Body).Decode(&acquired); err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != 200 || acquired["active"] != true || acquired["token"] != "tok-123" || acquired["paused"] != false {
+		t.Fatalf("unexpected acquire response: code=%d body=%#v", res.StatusCode, acquired)
+	}
+
+	// Duplicate acquire conflicts with 409.
+	res, err = http.Post(ctrl.URL+"/backup-quiet", "application/json", strings.NewReader(`{"ttl_seconds":45}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != 409 {
+		t.Fatalf("expected 409 on duplicate acquire, got %d", res.StatusCode)
+	}
+
+	// GET /backup-quiet reports status without altering /status paused=false.
+	res, err = http.Get(ctrl.URL + "/backup-quiet")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var polled map[string]any
+	if err := json.NewDecoder(res.Body).Decode(&polled); err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != 200 || polled["active"] != true || polled["paused"] != false {
+		t.Fatalf("unexpected poll response: code=%d body=%#v", res.StatusCode, polled)
+	}
+
+	// Wrong token returns 409; valid token releases with 200.
+	res, err = http.Post(ctrl.URL+"/backup-quiet/release", "application/json", strings.NewReader(`{"token":"bad"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != 409 {
+		t.Fatalf("expected 409 for wrong token, got %d", res.StatusCode)
+	}
+	res, err = http.Post(ctrl.URL+"/backup-quiet/release", "application/json", strings.NewReader(`{"token":"tok-123"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != 200 {
+		t.Fatalf("expected 200 on release, got %d", res.StatusCode)
+	}
+
+	// Instance state file must be completely untouched by backup quiet operations.
+	afterRaw, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	afterInfo, err := os.Stat(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(beforeRaw) != string(afterRaw) || !beforeInfo.ModTime().Equal(afterInfo.ModTime()) {
+		t.Fatal("backup quiet endpoints modified persisted instance state")
+	}
+	if i.Status()["paused"] != false {
+		t.Fatalf("instance paused changed: %#v", i.Status())
+	}
+}

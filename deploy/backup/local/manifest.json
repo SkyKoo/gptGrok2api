@@ -2,7 +2,7 @@
   "files": {
     "backup_catalog.py": "a32ad2910520ec4e45629c67749d400ab58e4e626af6b83d9c02b33839c9dbb6",
     "backup_retention.py": "54c442bb595e9bf9a855935ea281837150a29e21c3ef54b6850d35158b2a0a7a",
-    "oracle-backup-daily.py": "baeb676566adc1a3b6f4876c00991a43b8d16b3423162807fb920748f452b75a",
+    "oracle-backup-daily.py": "ff4042fa698cc4627aa50f1e9fd0d46a4a9d62010dbefb9ce804e8882378a45f",
     "oracle-backup-maintenance.py": "0df35cb8c8be01b8fda8a770e6960a21eb31df55de42ccaf7715dc88a51df738"
   },
   "format": "ogg-backup-local-package-v1",

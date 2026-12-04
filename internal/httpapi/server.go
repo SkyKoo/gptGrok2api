@@ -54,6 +54,9 @@ type Server struct {
 	deployMu                  sync.Mutex
 	deployPaused              bool
 	deployBackground          int
+	backupQuietUntil          time.Time
+	backupQuietToken          string
+	backupQuietSurvival       int
 	workersOnce               sync.Once
 	proxyBindingMu            sync.Mutex
 	authStartMu               sync.Mutex

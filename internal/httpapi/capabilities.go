@@ -73,7 +73,7 @@ func (s *Server) capabilityScheduler() { s.runCapabilitySchedule(s.refreshDueCap
 func (s *Server) modelCapabilityScheduler() {
 	s.runCapabilitySchedule(func() {
 		s.refreshDueModels()
-		s.refreshDueGrokWebModels(context.Background(), "", 2, nil)
+		s.refreshScheduledGrokWebModels(context.Background(), 2)
 	})
 }
 func (s *Server) runCapabilitySchedule(work func()) {
@@ -123,7 +123,7 @@ func (s *Server) refreshDueCapabilities() {
 			return
 		default:
 		}
-		if _, e := os.Stat(filepath.Join(s.cfg.DataDir, "cfm-maintenance")); !os.IsNotExist(e) {
+		if _, e := os.Stat(filepath.Join(s.cfg.DataDir, "cfm-maintenance")); !os.IsNotExist(e) || s.backupQuietActive() {
 			return
 		}
 		a := accounts.Account{Token: accountToken(row), Fields: row}

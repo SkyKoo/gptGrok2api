@@ -61,7 +61,12 @@ func (s *Server) runGrokProbeCycle() {
 	config := s.registerStore.GrokProbeSchedulerStatus()
 	_ = s.registerStore.UpdateGrokProbeSchedulerRuntime(true, "", stringValue(config["last_finished_at"]), "")
 	var cycleErr error
+	interruptedByBackupQuiet := false
 	defer func() {
+		if interruptedByBackupQuiet {
+			_ = s.registerStore.UpdateGrokProbeSchedulerRuntime(false, "", stringValue(config["last_finished_at"]), stringValue(config["error"]))
+			return
+		}
 		finished := time.Now().UTC()
 		message := ""
 		if cycleErr != nil {
@@ -147,6 +152,10 @@ func (s *Server) runGrokProbeCycle() {
 loop:
 	for _, job := range jobs {
 		if _, err := os.Stat(filepath.Join(s.cfg.DataDir, "cfm-maintenance")); !os.IsNotExist(err) {
+			break
+		}
+		if s.backupQuietActive() {
+			interruptedByBackupQuiet = true
 			break
 		}
 		if !boolValue(s.registerStore.GrokProbeSchedulerStatus()["enabled"], false) {

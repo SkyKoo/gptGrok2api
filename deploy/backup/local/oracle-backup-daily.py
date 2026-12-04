@@ -315,13 +315,14 @@ def capture_cfm_once(core, work):
     # may legitimately update core JSON while these media bytes are being read.
     _, copied_media_identities = inventory(media, stage / 'service')
     unchanged(stat_inventory(media) == copied_media_identities, 'media changed while preparing core snapshot')
-    directories, directory_identities = directory_window(core, root)
-    # The project's helper checks persisted core files and SQL before/after its
-    # own collection and rejects a mixed snapshot. Do not weaken that check.
-    contents, receipt = core.snapshot_once()
-    unchanged(directory_window(core, root) == (directories, directory_identities),
-            'business directories changed during core snapshot')
-    unchanged(stat_inventory(media) == copied_media_identities, 'media changed around core snapshot')
+    with core.backup_quiet_window(root):
+        directories, directory_identities = directory_window(core, root)
+        # The project's helper checks persisted core files and SQL before/after its
+        # own collection and rejects a mixed snapshot. Do not weaken that check.
+        contents, receipt = core.snapshot_once()
+        unchanged(directory_window(core, root) == (directories, directory_identities),
+                'business directories changed during core snapshot')
+        unchanged(stat_inventory(media) == copied_media_identities, 'media changed around core snapshot')
     write_core(stage, contents, receipt, directories)
     preserve_root(root, stage / 'service')
     return stage, receipt, {'media_included': True, 'authentication_state_included': True,

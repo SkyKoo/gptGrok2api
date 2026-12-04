@@ -139,6 +139,7 @@ class DailyTests(unittest.TestCase):
                      for name, content in contents.items()}
             return contents, {'files': files}
         helper = types.SimpleNamespace(source_paths=lambda source: [account], snapshot_once=snapshot, SnapshotChanged=daily.SnapshotChanged,
+                                       backup_quiet_window=lambda source=None: contextlib.nullcontext(),
                                        TOP=(), DATA_DIRS={'image_tasks'})
         work = self.root / 'work'; work.mkdir()
         return root, account, media, helper, work
@@ -156,6 +157,39 @@ class DailyTests(unittest.TestCase):
         self.assertEqual((stage / 'service/data/accounts.json').read_bytes(), b'{"version":2}')
         self.assertEqual((stage / 'service/data/files/image.bin').read_bytes(), b'original media')
         self.assertTrue(scope['media_included'])
+
+    def test_backup_quiet_window_wraps_only_core_window_and_releases_on_change(self):
+        root, account, media, helper, work = self.core_fixture()
+        events = []
+        original_inventory = daily.inventory
+        original_snapshot = helper.snapshot_once
+
+        @contextlib.contextmanager
+        def tracked_quiet(source=None):
+            events.append(('quiet_enter', source))
+            try:
+                yield
+            finally:
+                events.append(('quiet_exit', source))
+
+        def tracked_inventory(roots, destination=None):
+            events.append(('media_copy', destination is not None))
+            return original_inventory(roots, destination)
+
+        def tracked_snapshot():
+            events.append(('snapshot_once', True))
+            return original_snapshot()
+
+        helper.backup_quiet_window = tracked_quiet
+        helper.snapshot_once = tracked_snapshot
+        with mock.patch.object(daily, 'ROOT', root), mock.patch.object(daily, 'inventory', side_effect=tracked_inventory):
+            daily.capture_cfm(helper, work)
+        self.assertEqual(events, [
+            ('media_copy', True),
+            ('quiet_enter', root),
+            ('snapshot_once', True),
+            ('quiet_exit', root),
+        ])
 
     def test_media_change_during_core_snapshot_rejected_even_with_mtime_restored(self):
         root, account, media, helper, work = self.core_fixture()
@@ -221,6 +255,7 @@ class DailyTests(unittest.TestCase):
                     {'data/accounts.json': (len(captured),)})
         with mock.patch.object(daily, 'ROOT', root), mock.patch.object(core, 'SOURCE', root), \
              mock.patch.object(core, 'TOP', ()), mock.patch.object(core, 'DATA_DIRS', {'image_tasks'}), \
+             mock.patch.object(core, 'backup_quiet_window', return_value=contextlib.nullcontext()), \
              mock.patch.object(core, 'source_paths', return_value=[account]), \
              mock.patch.object(core, 'capture', side_effect=changing_capture), \
              mock.patch.object(core, 'pg_guard', return_value={}), \

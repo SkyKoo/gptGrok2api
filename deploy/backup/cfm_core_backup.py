@@ -5,6 +5,7 @@ Deploy this exact file to /opt/gptgrok2api/tools/backup-core.py. Keep secrets an
 site-specific 1Panel job IDs in private server state, never in this repository.
 """
 import argparse
+import contextlib
 import datetime as dt
 import fcntl
 import fnmatch
@@ -31,6 +32,11 @@ ROOT = Path('/opt/1panel/backup/ogg-cfm-core')
 SOURCE = Path('/opt/gptgrok2api')
 PG = 'gptgrok2api-postgres-1'
 REDIS = 'gptgrok2api-redis-1'
+CONTROL_PORT = 9091
+SLOT_CONTAINERS = ('gptgrok2api-blue-1', 'gptgrok2api-green-1')
+BACKUP_QUIET_TTL_SECONDS = 60
+BACKUP_QUIET_DRAIN_TIMEOUT = 30
+BACKUP_QUIET_MIN_REMAINING = 20
 RUN_NAME = 'O-CFM-Core-GoogleDrive'
 UPLOAD_NAME = 'O-CFM-Core-Upload-GoogleDrive'
 MAX_BYTES = 64 * 1024 * 1024
@@ -514,11 +520,81 @@ def snapshot_once():
     return contents, receipt
 
 
+def control_request(container, path, body=None, timeout=10):
+    args = ['docker', 'exec', container, 'wget', '-T', str(timeout), '-O', '-']
+    if body is not None:
+        args += ['--header=Content-Type: application/json', '--post-data=' + json.dumps(body)]
+    args.append(f'http://127.0.0.1:{CONTROL_PORT}{path}')
+    try:
+        proc = subprocess.run(args, capture_output=True, timeout=timeout + 5)
+    except subprocess.TimeoutExpired:
+        raise BackupError('CFM control request timed out') from None
+    if proc.returncode != 0:
+        stderr = proc.stderr.decode(errors='replace')
+        if '409' in stderr:
+            raise SnapshotChanged('CFM control reported transient conflict')
+        raise BackupError('CFM control request failed; private output withheld')
+    require(len(proc.stdout) <= MAX_BYTES, 'CFM control output exceeds backup limit')
+    data = json.loads(proc.stdout)
+    require(isinstance(data, dict), 'invalid CFM control response')
+    return data
+
+
+def active_writer_container():
+    raw = run(['docker', 'ps', '--format', '{{.Names}}'], timeout=15).decode()
+    running = [name for name in raw.splitlines() if name in SLOT_CONTAINERS]
+    active = []
+    for name in sorted(running):
+        status = control_request(name, '/status')
+        if status.get('phase') == 'active' and status.get('writer_lease') is True:
+            active.append((name, status))
+    require(len(active) != 0, 'no active CFM writer container found')
+    require(len(active) == 1, 'multiple active CFM writer containers found')
+    container, status = active[0]
+    require(status.get('paused') is False, 'CFM is paused for deployment')
+    return container
+
+
+@contextlib.contextmanager
+def backup_quiet_window(root=SOURCE, ttl_seconds=BACKUP_QUIET_TTL_SECONDS,
+                        drain_timeout=BACKUP_QUIET_DRAIN_TIMEOUT):
+    """Quiet periodic background schedulers in RAM without pausing user traffic."""
+    require(not (root / 'data/cfm-maintenance').exists(), 'CFM is under maintenance')
+    require(1 <= ttl_seconds <= 90, 'invalid backup quiet ttl')
+    container = active_writer_container()
+    acquired = control_request(container, '/backup-quiet', {'ttl_seconds': ttl_seconds})
+    token = acquired.get('token')
+    require(isinstance(token, str) and token, 'invalid backup quiet lease token')
+    try:
+        deadline = time.monotonic() + drain_timeout
+        status = acquired
+        while status.get('busy', 0) != 0:
+            if time.monotonic() >= deadline:
+                raise SnapshotChanged('CFM background schedulers remained busy during quiet window')
+            time.sleep(0.25)
+            status = control_request(container, '/backup-quiet')
+            if not status.get('active'):
+                raise SnapshotChanged('backup quiet lease expired before background drained')
+        expires_at = status.get('expires_at')
+        if expires_at:
+            expires = dt.datetime.fromisoformat(expires_at.replace('Z', '+00:00'))
+            remaining = (expires - dt.datetime.now(dt.timezone.utc)).total_seconds()
+            if remaining < BACKUP_QUIET_MIN_REMAINING:
+                raise SnapshotChanged('remaining backup quiet lease too short for snapshot')
+        yield
+    finally:
+        try:
+            control_request(container, '/backup-quiet/release', {'token': token})
+        except Exception:
+            emit('backup_quiet_release_warning', container=container)
+
+
 def snapshot():
     """Retry only known concurrent changes, at most three complete collections."""
     for attempt in range(1, 4):
         try:
-            contents, receipt = snapshot_once()
+            with backup_quiet_window(SOURCE):
+                contents, receipt = snapshot_once()
         except SnapshotChanged:
             emit('collection_changed', attempt=attempt)
             if attempt < 3:

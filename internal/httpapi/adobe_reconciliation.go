@@ -90,7 +90,7 @@ func (s *Server) adobeReconciliationAllowed() bool {
 		return false
 	}
 	s.deployMu.Lock()
-	allowed := !s.deployPaused && !s.deploySealed
+	allowed := !s.deployPaused && !s.deploySealed && !s.backupQuietActiveLocked(time.Now())
 	s.deployMu.Unlock()
 	return allowed
 }

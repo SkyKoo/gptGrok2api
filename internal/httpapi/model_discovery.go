@@ -108,7 +108,7 @@ func (s *Server) refreshDueModels() {
 	}
 	count := 0
 	for _, row := range rows {
-		if _, e := os.Stat(filepath.Join(s.cfg.DataDir, "cfm-maintenance")); !os.IsNotExist(e) {
+		if _, e := os.Stat(filepath.Join(s.cfg.DataDir, "cfm-maintenance")); !os.IsNotExist(e) || s.backupQuietActive() {
 			return
 		}
 		a := accounts.Account{Token: accountToken(row), Fields: row}

@@ -2,16 +2,118 @@ package httpapi
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"time"
 
 	"github.com/auucoder/gptgrok2api-go/internal/tasks"
 )
 
+const maxBackupQuietTTL = 90 * time.Second
+
+func (s *Server) backupQuietActiveLocked(now time.Time) bool {
+	return !s.backupQuietUntil.IsZero() && now.Before(s.backupQuietUntil)
+}
+
+func (s *Server) backupQuietActive() bool {
+	s.deployMu.Lock()
+	defer s.deployMu.Unlock()
+	return s.backupQuietActiveLocked(time.Now())
+}
+
+func (s *Server) beginBackupQuietSurvival() {
+	s.deployMu.Lock()
+	s.backupQuietSurvival++
+	s.deployMu.Unlock()
+}
+
+func (s *Server) endBackupQuietSurvival() {
+	s.deployMu.Lock()
+	s.backupQuietSurvival--
+	s.deployMu.Unlock()
+}
+
+func (s *Server) backupQuietStatusLocked(now time.Time) map[string]any {
+	active := s.backupQuietActiveLocked(now)
+	expiresAt := ""
+	if active {
+		expiresAt = s.backupQuietUntil.UTC().Format(time.RFC3339)
+	}
+	return map[string]any{
+		"active":            active,
+		"expires_at":        expiresAt,
+		"background_active": s.deployBackground,
+		"survival_active":   s.backupQuietSurvival,
+		"busy":              s.deployBackground + s.backupQuietSurvival,
+	}
+}
+
+// BackupQuietStatus reports in-memory backup quiet lease state and active
+// periodic background writers without touching disk or request admission.
+func (s *Server) BackupQuietStatus() map[string]any {
+	s.deployMu.Lock()
+	defer s.deployMu.Unlock()
+	return s.backupQuietStatusLocked(time.Now())
+}
+
+// BeginBackupQuiet acquires a bounded in-memory lease that pauses only
+// periodic background schedulers so online backups can observe a quiet state
+// without pausing user traffic or modifying persistent config/slot files.
+func (s *Server) BeginBackupQuiet(ttl time.Duration) (map[string]any, error) {
+	if ttl < time.Second || ttl > maxBackupQuietTTL {
+		return nil, errors.New("backup quiet ttl must be between 1s and 90s")
+	}
+	buf := make([]byte, 16)
+	if _, err := rand.Read(buf); err != nil {
+		return nil, errors.New("failed to generate backup quiet token")
+	}
+	token := hex.EncodeToString(buf)
+	s.deployMu.Lock()
+	defer s.deployMu.Unlock()
+	if s.deploySealed {
+		return nil, errors.New("instance is sealed")
+	}
+	if s.deployPaused {
+		return nil, errors.New("instance is paused for deployment")
+	}
+	now := time.Now()
+	if s.backupQuietActiveLocked(now) {
+		return nil, errors.New("backup quiet lease already active")
+	}
+	s.backupQuietToken = token
+	s.backupQuietUntil = now.Add(ttl)
+	status := s.backupQuietStatusLocked(now)
+	status["token"] = token
+	return status, nil
+}
+
+// EndBackupQuiet releases an active backup quiet lease if the caller owns the
+// token; an already-expired or already-released lease succeeds idempotently.
+func (s *Server) EndBackupQuiet(token string) (map[string]any, error) {
+	if token == "" {
+		return nil, errors.New("backup quiet token required")
+	}
+	s.deployMu.Lock()
+	defer s.deployMu.Unlock()
+	now := time.Now()
+	if s.backupQuietActiveLocked(now) {
+		if s.backupQuietToken != token {
+			return nil, errors.New("backup quiet token mismatch")
+		}
+		s.backupQuietUntil = time.Time{}
+		s.backupQuietToken = ""
+	} else {
+		s.backupQuietUntil = time.Time{}
+		s.backupQuietToken = ""
+	}
+	return s.backupQuietStatusLocked(now), nil
+}
+
 func (s *Server) beginDeploymentBackground() bool {
 	s.deployMu.Lock()
 	defer s.deployMu.Unlock()
-	if s.deployPaused || s.deploySealed {
+	if s.deployPaused || s.deploySealed || s.backupQuietActiveLocked(time.Now()) {
 		return false
 	}
 	s.deployBackground++

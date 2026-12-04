@@ -56,6 +56,9 @@ func (s *Server) cleanupExpiredImages() (int, int64) {
 	var removedBytes int64
 	for _, root := range []string{s.cfg.ImageDataDir, s.logInputImagesDir()} {
 		_ = filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
+			if s.backupQuietActive() {
+				return filepath.SkipAll
+			}
 			if err != nil || info == nil || info.IsDir() || !info.ModTime().Before(cutoff) {
 				return nil
 			}
@@ -65,7 +68,9 @@ func (s *Server) cleanupExpiredImages() (int, int64) {
 			}
 			return nil
 		})
-		cleanupEmptyDirs(root)
+		if !s.backupQuietActive() {
+			cleanupEmptyDirs(root)
+		}
 	}
 	return removed, removedBytes
 }

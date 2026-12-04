@@ -81,8 +81,17 @@ func (s *Server) refreshGrokWebModels(ctx context.Context, a accounts.Account) e
 	}
 	return saveErr
 }
+func (s *Server) refreshScheduledGrokWebModels(ctx context.Context, limit int) {
+	s.refreshGrokWebModelsBatch(ctx, "", limit, nil, true)
+}
 func (s *Server) refreshDueGrokWebModels(ctx context.Context, mode string, limit int, excluded map[string]bool) {
+	s.refreshGrokWebModelsBatch(ctx, mode, limit, excluded, false)
+}
+func (s *Server) refreshGrokWebModelsBatch(ctx context.Context, mode string, limit int, excluded map[string]bool, scheduled bool) {
 	if _, err := os.Stat(filepath.Join(s.cfg.DataDir, "cfm-maintenance")); !os.IsNotExist(err) {
+		return
+	}
+	if scheduled && s.backupQuietActive() {
 		return
 	}
 	items := s.grokWebAccounts()
@@ -95,7 +104,7 @@ func (s *Server) refreshDueGrokWebModels(ctx context.Context, mode string, limit
 	}
 	count := 0
 	for _, a := range items {
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || (scheduled && s.backupQuietActive()) {
 			return
 		}
 		if !model.DecodeGrokWebCatalog(a.Fields["grok_web_catalog"]).Due(time.Now()) {

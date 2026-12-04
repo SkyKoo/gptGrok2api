@@ -61,16 +61,30 @@ func (s *Server) executeOpenAISurvival() {
 	counts := map[string]int{}
 	sem := make(chan struct{}, concurrency)
 	var wg sync.WaitGroup
+loop:
 	for _, account := range items {
 		account := account
 		if strings.TrimSpace(accountToken(account)) == "" || s.skipAccountRecoveryProbe(account) {
 			continue
 		}
+		for s.backupQuietActive() {
+			select {
+			case <-s.probeStop:
+				break loop
+			case <-time.After(100 * time.Millisecond):
+			}
+		}
+		select {
+		case <-s.probeStop:
+			break loop
+		case sem <- struct{}{}:
+		}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			sem <- struct{}{}
 			defer func() { <-sem }()
+			s.beginBackupQuietSurvival()
+			defer s.endBackupQuietSurvival()
 			status := s.survivalProbe(account, refreshCredentials)
 			mu.Lock()
 			counts[status]++

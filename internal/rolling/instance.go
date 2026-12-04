@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -16,12 +17,15 @@ import (
 const Protocol = "cfm-single-writer-v1"
 
 type Application struct {
-	Handler  http.Handler
-	Pause    func(bool)
-	Status   func() map[string]int
-	Start    func()
-	Shutdown func(context.Context) error
-	Seal     func(context.Context) error
+	Handler           http.Handler
+	Pause             func(bool)
+	Status            func() map[string]int
+	Start             func()
+	Shutdown          func(context.Context) error
+	Seal              func(context.Context) error
+	BackupQuietBegin  func(time.Duration) (map[string]any, error)
+	BackupQuietEnd    func(string) (map[string]any, error)
+	BackupQuietStatus func() map[string]any
 }
 
 type telemetryWatch struct {
@@ -347,6 +351,14 @@ func (i *Instance) Control() http.Handler {
 			gateway.Control().ServeHTTP(w, copy)
 			return
 		}
+		if r.URL.Path == "/backup-quiet" {
+			i.handleBackupQuiet(w, r)
+			return
+		}
+		if r.URL.Path == "/backup-quiet/release" {
+			i.handleBackupQuietRelease(w, r)
+			return
+		}
 		if r.URL.Path == "/status" && r.Method == "GET" {
 			_ = json.NewEncoder(w).Encode(i.Status())
 			return
@@ -376,6 +388,88 @@ func (i *Instance) Control() http.Handler {
 		}
 		_ = json.NewEncoder(w).Encode(i.Status())
 	})
+}
+
+func (i *Instance) handleBackupQuiet(w http.ResponseWriter, r *http.Request) {
+	i.mu.Lock()
+	phase, paused, hasLease, app := i.phase, i.paused, i.lease != nil, i.app
+	i.mu.Unlock()
+	switch r.Method {
+	case "GET":
+		if phase != "active" || app == nil || app.BackupQuietStatus == nil {
+			w.WriteHeader(409)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "instance backup quiet status unavailable"})
+			return
+		}
+		status := app.BackupQuietStatus()
+		status["phase"] = phase
+		status["paused"] = paused
+		status["writer_lease"] = hasLease
+		_ = json.NewEncoder(w).Encode(status)
+	case "POST":
+		if phase != "active" || paused || !hasLease || app == nil || app.BackupQuietBegin == nil {
+			w.WriteHeader(409)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "instance is not active and running"})
+			return
+		}
+		var body struct {
+			TTLSeconds int `json:"ttl_seconds"`
+		}
+		dec := json.NewDecoder(io.LimitReader(r.Body, 4096))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&body); err != nil || body.TTLSeconds < 1 || body.TTLSeconds > 90 {
+			w.WriteHeader(400)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "ttl_seconds must be an integer between 1 and 90"})
+			return
+		}
+		result, err := app.BackupQuietBegin(time.Duration(body.TTLSeconds) * time.Second)
+		if err != nil {
+			w.WriteHeader(409)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+			return
+		}
+		result["phase"] = phase
+		result["paused"] = paused
+		result["writer_lease"] = hasLease
+		_ = json.NewEncoder(w).Encode(result)
+	default:
+		w.WriteHeader(405)
+	}
+}
+
+func (i *Instance) handleBackupQuietRelease(w http.ResponseWriter, r *http.Request) {
+	if r.Method != "POST" {
+		w.WriteHeader(405)
+		return
+	}
+	i.mu.Lock()
+	phase, paused, hasLease, app := i.phase, i.paused, i.lease != nil, i.app
+	i.mu.Unlock()
+	if phase != "active" || app == nil || app.BackupQuietEnd == nil {
+		w.WriteHeader(409)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": "instance backup quiet unavailable"})
+		return
+	}
+	var body struct {
+		Token string `json:"token"`
+	}
+	dec := json.NewDecoder(io.LimitReader(r.Body, 4096))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&body); err != nil || strings.TrimSpace(body.Token) == "" {
+		w.WriteHeader(400)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": "token is required"})
+		return
+	}
+	result, err := app.BackupQuietEnd(body.Token)
+	if err != nil {
+		w.WriteHeader(409)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+		return
+	}
+	result["phase"] = phase
+	result["paused"] = paused
+	result["writer_lease"] = hasLease
+	_ = json.NewEncoder(w).Encode(result)
 }
 
 func (i *Instance) SetGatewayFactory(factory func(bool) (*Gateway, error)) {
